@@ -79,6 +79,19 @@ extension patterns of the zoptia0netlink library.
 | `ipset.zig`    | ~965  | IP sets over `NETLINK_NETFILTER` |
 | `genl.zig`     | ~340  | Generic netlink family resolution and request helpers |
 | `ethtool.zig`  | ~1340 | ethtool over generic netlink and ioctl |
+| `link_set.zig` | ~1010 | Operations that change existing links, VF settings, bridge port flags, bond slaves |
+| `route_encap.zig` | ~1020 | Route encapsulations: MPLS, SEG6, SEG6LOCAL, BPF, IP |
+| `bridge.zig`   | ~590  | Bridge VLANs, VLAN tunnel mappings, VXLAN VNI filter |
+| `xfrm*.zig`    | ~1890 | IPsec states, policies and monitor over `NETLINK_XFRM` |
+| `sock_diag.zig`| ~1250 | Socket diagnostics over `NETLINK_SOCK_DIAG` |
+| `devlink.zig`  | ~1520 | devlink over generic netlink |
+| `rdma.zig`     | ~740  | RDMA links and statistics over `NETLINK_RDMA` |
+| `vdpa.zig`     | ~750  | vDPA devices over generic netlink |
+| `fou.zig`, `gtp.zig`, `netdev.zig` | ~850 | Further generic netlink families |
+| `netns.zig`    | ~440  | Namespace ids and handles, sockets in other namespaces |
+| `sockopt.zig`  | ~280  | Netlink socket options |
+| `proc_event.zig` | ~400 | Process events over `NETLINK_CONNECTOR` |
+| `bpf.zig`      | ~170  | Minimal BPF program loading |
 
 Each of the modules from `rule.zig` down keeps its constants and types in its
 own file and its tests in `tests_<module>.zig`, which `tests.zig` imports.

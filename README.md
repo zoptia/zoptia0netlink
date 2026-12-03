@@ -92,6 +92,37 @@
 - `ethtool.netDevRssGet` / `netDevRssSet` -- RSS indirection table, hash key and hash function
 - `ethtool.netDevRxFlowInsert` / `netDevRxFlowDelete` / `netDevRxFlowList` / `netDevRxFlowGet` -- RX flow steering (ntuple) rules, IPv4 and IPv6
 - `ethtool.vethPeerIndex` / `ethtoolStats` -- ioctl-based helpers
+- `fou` -- Foo-over-UDP receive ports; `gtp` -- GTP PDP contexts; `netdev` -- queue query and leasing
+- `devlink` -- Devices, eswitch mode, ports, info, resources and parameters
+- `vdpa` -- Management devices, devices, config and vendor statistics
+
+### More Link Support
+
+- Creation and decoding of vxlan, bond (and bond slaves), bridge options, veth peers, vlan QoS maps, macvlan/macvtap, ipvlan/ipvtap, geneve, ipip/sit/ip6tnl, vti/vti6, erspan, vrf, gtp, xfrm, ipoib, bareudp, hsr, and any other kind by name
+- `linkModify`, `linkByAlias`, `linkVfList` (SR-IOV virtual functions), alternative names, statistics
+- `link_set` -- Alias, group, queue length, GSO/GRO limits, namespace moves, VF settings, bridge port flags, macvlan modes and source addresses, bond slaves
+
+### More Route, Address and Neighbor Support
+
+- `routeGet` / `routeGetWithOptions` -- Ask the kernel which route a destination takes
+- `routeAppend` / `routeChange` / `routeAddEcmp`, masked filters and an iterating list
+- Route metrics, and MPLS, SEG6, SEG6LOCAL, BPF and IP encapsulation, also per multipath nexthop
+- `addrListWithOptions`, peer addresses, address lifetimes and flags
+- `neighProxyList` / `neighListExecute`, bridge and VXLAN forwarding database entries
+- `bridge` -- Bridge VLANs, VLAN tunnel mappings and the VXLAN VNI filter
+
+### Other Netlink Protocols
+
+- `xfrm` -- IPsec states, policies, default policy and a monitor (`NETLINK_XFRM`)
+- `sock_diag` -- TCP, UDP, UNIX and XDP socket diagnostics, socket destroy (`NETLINK_SOCK_DIAG`)
+- `rdma` -- RDMA links, namespace mode, resources and statistics (`NETLINK_RDMA`)
+- `proc_event` -- Process events: fork, exec, exit, ... (`NETLINK_CONNECTOR`)
+
+### Namespaces and Socket Options
+
+- `netns` -- Namespace ids, opening namespaces by pid, name or path, and `openSocketAt` to open a netlink socket in another namespace
+- `sockopt` -- Timeouts, receive buffer size, strict checking, extended acks
+- `bpf` -- Loading a minimal BPF program (for tc and XDP)
 
 ## Quick Start
 

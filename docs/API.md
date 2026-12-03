@@ -531,6 +531,33 @@ place, and exposes its request builders and message parsers for testing.
 | `ipset` | `NETLINK_NETFILTER` | `ipsetProtocol`, `ipsetCreate/Destroy/Flush/Swap`, `ipsetList`, `ipsetListAll`, `ipsetAdd/Del/Test` |
 | `genl` | `NETLINK_GENERIC` | `genlFamilyGet`, `genlFamilyList` |
 | `ethtool` | `NETLINK_GENERIC` and ioctl | features, rings and RSS get/set; RX flow rule insert/delete/list/get; `vethPeerIndex`, `ethtoolStats` |
+| `fou` | `NETLINK_GENERIC` | `fouAdd`, `fouDel`, `fouList` |
+| `gtp` | `NETLINK_GENERIC` | `gtpPdpAdd`, `gtpPdpDel`, `gtpPdpList`, `gtpPdpByTid`, `gtpPdpByItei`, `gtpPdpByMsAddress` |
+| `netdev` | `NETLINK_GENERIC` | `netDevQueueGet`, `netDevQueueCreate` |
+| `devlink` | `NETLINK_GENERIC` | devices, eswitch get/set, ports (list, get, add, del, function set, split), info, resources, params get/set |
+| `vdpa` | `NETLINK_GENERIC` | management devices, device add/del/get/list, config, vendor statistics |
+| `link_set` | `NETLINK_ROUTE` and ioctl | `linkSetAlias`, `linkSetGroup`, `linkSetTxQLen`, GSO/GRO limits, `linkSetNsFd`/`linkSetNsPid`, `linkAddAltName`, `linkSetVf*`, bridge port flags and `linkGetProtinfo`, macvlan and VXLAN setters, bond slaves |
+| `bridge` | `NETLINK_ROUTE` | `bridgeVlanAdd/Del/List` (and ranges), VLAN tunnel mappings, `bridgeVniAdd/Del/List` |
+| `route_encap` | -- | encap types used by `Route.encap`: MPLS, SEG6, SEG6LOCAL, BPF, IP |
+| `xfrm` | `NETLINK_XFRM` | `xfrmStateAdd/Update/Del/Get/List/Flush/AllocSpi`, `xfrmPolicyAdd/Update/Del/Get/List/Flush`, default policy, `XfrmMonitor` |
+| `sock_diag` | `NETLINK_SOCK_DIAG` (4) | `socketGet`, `socketDestroy`, `socketDiagTCP(Info)`, `socketDiagUDP(Info)`, `unixSocketDiag(Info)`, `socketDiagXDP` |
+| `rdma` | `NETLINK_RDMA` (20) | link list/get/add/del/rename, namespace mode, move to a namespace, resources, port statistics |
+| `proc_event` | `NETLINK_CONNECTOR` | `Subscription` for process events |
+| `netns` | `NETLINK_ROUTE`, syscalls | `getNetNsId*`, `setNetNsId*`, `openCurrent/ByPid/ByName/ByPath`, `create`, `enter`, `Switch`, `openSocketAt` |
+| `sockopt` | any | timeouts, receive buffer size, strict check, ext ack, `NETLINK_LISTEN_ALL_NSID` |
+| `bpf` | `bpf(2)` | `loadSimpleBpf`, `progLoad` |
+
+Additions to the core modules, documented in their source files:
+
+- `link`: `linkModify`, `linkByAlias`, `linkVfList`, `linkTuntapAddQueues`, and
+  the attributes of every link kind listed in the README. An optional field
+  left `null` is not sent, so the kernel default applies.
+- `route`: `routeGet`, `routeGetWithOptions`, `routeAppend`, `routeChange`,
+  `routeAddEcmp`, `routeListFilteredMask`, `routeListFilteredIter`; metrics and
+  `Route.encap`. A `Route` is about 7 KiB because each of its 16 inline
+  nexthops can carry an encap; prefer `routeListFilteredIter` for large tables.
+- `addr`: `addrListWithOptions`, `parseAddr`; `neigh`: `neighProxyList`,
+  `neighListExecute` with `NeighFilter`.
 
 Notes that apply across them:
 

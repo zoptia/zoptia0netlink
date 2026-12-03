@@ -13,6 +13,11 @@
 #            is downloaded with apt-get and unpacked, without installing it)
 #   MODULES  module directory (default: /lib/modules/$(uname -r))
 #   TIMEOUT  seconds before the VM is killed (default: 600)
+#   TESTS    root source file of the tests to run (default: src/tests.zig),
+#            for example TESTS=src/tests_qdisc.zig
+#   EXTRA_MODULES  further kernel modules to load, space separated
+#   TEST_VM_DIR    work directory (default: .zig-cache/test-vm); give each
+#                  concurrent run its own
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -28,7 +33,8 @@ esac
 KVER="$(uname -r)"
 MODULES="${MODULES:-/lib/modules/$KVER}"
 TIMEOUT="${TIMEOUT:-600}"
-WORK="$SCRIPT_DIR/.zig-cache/test-vm"
+TESTS="${TESTS:-src/tests.zig}"
+WORK="${TEST_VM_DIR:-$SCRIPT_DIR/.zig-cache/test-vm}"
 ROOT="$WORK/root"
 
 die() { echo "test-vm: $*" >&2; exit 2; }
@@ -74,14 +80,20 @@ mkdir -p "$ROOT"/{bin,proc,sys,dev,mods,tmp}
 cp "$BUSYBOX" "$ROOT/bin/busybox"
 
 echo "test-vm: building tests ($MODE)"
-zig test src/tests.zig "${ZIG_OPT[@]}" --test-no-exec -femit-bin="$ROOT/bin/tests"
+zig test "$TESTS" "${ZIG_OPT[@]}" --test-no-exec -femit-bin="$ROOT/bin/tests"
 
 # Link types, netfilter subsystems, and every qdisc, classifier, action and
 # ipset type the kernel ships. Modules that do not exist (or are built in)
 # are skipped.
 MODS="dummy veth ifb bridge 8021q vxlan macvlan macvtap ipvlan bonding geneve
 ip_gre ip6_gre ipip ip6_tunnel sit ip_vti vrf wireguard netkit tun
-nfnetlink nf_conntrack nf_conntrack_netlink ip_set"
+fou fou6 gtp netdevsim bareudp hsr ip6_vti ipvtap nlmon br_netfilter
+rdma_rxe siw vdpa vdpa_sim vdpa_sim_net virtio_vdpa
+inet_diag tcp_diag udp_diag unix_diag xsk_diag raw_diag tcp_bbr cn
+mpls_router mpls_iptunnel
+xfrm_user xfrm_algo esp4 esp6 ah4 ah6 ipcomp ipcomp6 xfrm_ipcomp xfrm_interface
+authenc authencesn echainiv xfrm4_tunnel xfrm6_tunnel tunnel4 tunnel6 deflate
+nfnetlink nf_conntrack nf_conntrack_netlink ip_set ${EXTRA_MODULES:-}"
 for dir in net/sched net/netfilter/ipset; do
     for f in "$MODULES/kernel/$dir"/*.ko*; do
         [ -e "$f" ] || continue

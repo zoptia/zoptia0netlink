@@ -1041,6 +1041,8 @@ pub const NetlinkRequest = struct {
 
     fn executeOnce(self: *NetlinkRequest, sock: *NetlinkSocket, allocator: std.mem.Allocator) ![][]u8 {
         if (self.overflowed) return error.RequestTooLarge;
+        // Only a rejection by the kernel sets it again.
+        sock.last_errno = 0;
         self.hdr.seq = sock.getNextSeq();
         self.hdr.pid = sock.sa.pid;
 
@@ -1075,11 +1077,18 @@ pub const NetlinkRequest = struct {
                 if (hdr.flags & NLM_F_DUMP_INTR != 0) dump_interrupted = true;
 
                 if (hdr.type_ == NLMSG_DONE) {
-                    if (dump_interrupted) {
-                        for (results.items) |item| allocator.free(item);
-                        results.deinit(allocator);
-                        return error.DumpInterrupted;
+                    // The payload of NLMSG_DONE is the dump's return code: a
+                    // dump that failed part-way ends with a negative errno
+                    // here instead of an NLMSG_ERROR message.
+                    if (hdr.len >= @sizeOf(NlMsgHdr) + 4) {
+                        const done: i32 = @bitCast(std.mem.readInt(u32, recv_buf[offset + @sizeOf(NlMsgHdr) ..][0..4], native_endian));
+                        if (done < 0) {
+                            sock.last_errno = @intCast(-@as(i64, done));
+                            return error.NetlinkError;
+                        }
                     }
+                    // The errdefer above frees what was collected.
+                    if (dump_interrupted) return error.DumpInterrupted;
                     return try results.toOwnedSlice(allocator);
                 }
 
@@ -1108,11 +1117,8 @@ pub const NetlinkRequest = struct {
                 }
 
                 if (hdr.flags & NLM_F_MULTI == 0) {
-                    if (dump_interrupted) {
-                        for (results.items) |item| allocator.free(item);
-                        results.deinit(allocator);
-                        return error.DumpInterrupted;
-                    }
+                    // The errdefer above frees what was collected.
+                    if (dump_interrupted) return error.DumpInterrupted;
                     return try results.toOwnedSlice(allocator);
                 }
 

@@ -5,12 +5,28 @@ const testing = std.testing;
 test {
     _ = @import("tests_rule.zig");
     _ = @import("tests_subscribe.zig");
+    _ = @import("tests_link_types.zig");
+    _ = @import("tests_link_set.zig");
+    _ = @import("tests_addr_neigh.zig");
+    _ = @import("tests_route.zig");
+    _ = @import("tests_bridge.zig");
     _ = @import("tests_ipset.zig");
     _ = @import("tests_conntrack.zig");
     _ = @import("tests_qdisc.zig");
     _ = @import("tests_filter.zig");
     _ = @import("tests_genl.zig");
     _ = @import("tests_ethtool.zig");
+    _ = @import("tests_fou.zig");
+    _ = @import("tests_gtp.zig");
+    _ = @import("tests_netdev.zig");
+    _ = @import("tests_xfrm.zig");
+    _ = @import("tests_devlink.zig");
+    _ = @import("tests_rdma.zig");
+    _ = @import("tests_sock_diag.zig");
+    _ = @import("tests_netns.zig");
+    _ = @import("tests_proc_event.zig");
+    _ = @import("tests_bpf.zig");
+    _ = @import("tests_vdpa.zig");
 }
 const netlink = @import("netlink.zig");
 const nl = netlink.nl;
@@ -133,6 +149,13 @@ test "IPNet contains clamps a prefix longer than the address" {
     const net = types.IPNet{ .ip = .{ .v4 = .{ 10, 0, 0, 1 } }, .prefix_len = 64 };
     try testing.expect(net.contains(.{ .v4 = .{ 10, 0, 0, 1 } }));
     try testing.expect(!net.contains(.{ .v4 = .{ 10, 0, 0, 2 } }));
+}
+
+test "parseIPNet rejects a prefix longer than the address" {
+    try testing.expectError(error.InvalidCIDR, types.parseIPNet("10.0.0.1/33"));
+    try testing.expectError(error.InvalidCIDR, types.parseIPNet("2001:db8::1/129"));
+    _ = try types.parseIPNet("10.0.0.1/32");
+    _ = try types.parseIPNet("2001:db8::1/128");
 }
 
 test "IPNet contains /32" {

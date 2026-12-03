@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Links: creation and decoding of vxlan, bond and bond slaves, bridge options, veth peers, vlan QoS maps, macvlan/macvtap, ipvlan/ipvtap, geneve, ipip/sit/ip6tnl, vti/vti6, erspan, vrf, gtp, xfrm, ipoib, bareudp, hsr and arbitrary kinds; generic attributes (alias, group, queue length, GSO/GRO limits, queue counts, altnames, statistics); `linkModify`, `linkByAlias`, `linkVfList`, `linkTuntapAddQueues`
+- `link_set.zig`: the remaining operations on existing links (alias, altnames, group, txqlen, GSO/GRO limits, namespace moves, IPv6 address generation mode, VF settings, bridge port flags and `linkGetProtinfo`, bridge/macvlan/VXLAN setters, bond slaves)
+- Routes: `routeGet`, `routeGetWithOptions`, `routeAppend`, `routeChange`, `routeAddEcmp`, `routeListFilteredMask`, `routeListFilteredIter`; metrics with locks, realm, tos, input interface, preference, cache info; MPLS destinations; MPLS, SEG6, SEG6LOCAL, BPF and IP encapsulation on routes and multipath nexthops
+- Addresses: peer addresses, lifetimes, flags, metric, `addrListWithOptions` (including another namespace by id), `parseAddr`
+- Neighbors: `neighProxyList`, `neighListExecute`, bridge and VXLAN FDB attributes, cache info
+- `bridge.zig`: bridge VLANs, VLAN tunnel mappings and the VXLAN VNI filter
+- `xfrm.zig`: IPsec states, policies, default policy and monitor
+- `sock_diag.zig`: TCP, UDP, UNIX and XDP socket diagnostics and socket destroy
+- `devlink.zig`, `rdma.zig`, `vdpa.zig`, `fou.zig`, `gtp.zig`, `netdev.zig`
+- `netns.zig`: namespace ids, namespace handles and `openSocketAt`; `sockopt.zig`: socket options; `proc_event.zig`: process events; `bpf.zig`: minimal program loading
+- `test-vm.sh` accepts `TESTS`, `EXTRA_MODULES` and `TEST_VM_DIR`
 - Kernel notifications: `Subscription` delivers link, address, route and neighbor events (`subscribe.zig`), for example carrier loss when a cable is pulled
 - `NetlinkSocket.subscribe`, `addMembership`, `dropMembership`, `waitReadable` and `receiveEvents`; `nl.messages` to walk a received datagram; `RTNLGRP_*` constants
 - `LinkAttrs.isUp` and `LinkAttrs.hasCarrier`
@@ -16,7 +27,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `Route.eql` compares the fields upstream's `Equal` compares (it compared six before); `Route` grew to about 7 KiB
+- `buildRouteRequest` can return `InvalidEncap`; `LinkAddError` and `RouteError` gained `RequestTooLarge`
+- An encapsulation on a route is decoded only together with its `RTA_ENCAP_TYPE`
+- `parseAddrMsg` returns null for a message without an address; a peer address is reported as a host address with the prefix length on `peer`
+- `Neigh.ip` defaults to 0.0.0.0
+- veth: `peer.up` is applied after creation, because the kernel rejects a peer created up
+- `parseIPNet` rejects a prefix longer than the address
+- `last_errno` is reset at the start of every request
 - The library no longer refers to `std.posix`; file descriptors are `std.os.linux.fd_t` (the same type, `i32`)
+
+### Fixed
+
+- A dump that the kernel ends with an error code in `NLMSG_DONE` returned an empty result; it now fails with `NetlinkError`
+- An interrupted dump freed its partial results twice
+- A link alias given at creation was silently ignored by the kernel; `linkAdd` now applies it with a follow-up request
 
 ## [0.3.0] - 2026-12-03
 
