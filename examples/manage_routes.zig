@@ -129,14 +129,12 @@ fn listRoutes(sock: *netlink.NetlinkSocket, allocator: std.mem.Allocator) void {
         return;
     }
 
-    const writer = std.io.getStdErr().writer();
-
     for (routes) |route| {
         std.debug.print("  ", .{});
 
         // Destination
         if (route.dst) |dst| {
-            dst.ip.format(writer) catch {};
+            std.debug.print("{f}", .{dst.ip});
             std.debug.print("/{d}", .{dst.prefix_len});
         } else {
             std.debug.print("default", .{});
@@ -145,7 +143,7 @@ fn listRoutes(sock: *netlink.NetlinkSocket, allocator: std.mem.Allocator) void {
         // Gateway
         if (route.gw) |gw| {
             std.debug.print(" via ", .{});
-            gw.format(writer) catch {};
+            std.debug.print("{f}", .{gw});
         }
 
         // Output interface
@@ -165,7 +163,7 @@ fn listRoutes(sock: *netlink.NetlinkSocket, allocator: std.mem.Allocator) void {
         // Source
         if (route.src) |src| {
             std.debug.print(" src ", .{});
-            src.format(writer) catch {};
+            std.debug.print("{f}", .{src});
         }
 
         std.debug.print("\n", .{});

@@ -1,7 +1,7 @@
 const std = @import("std");
 const nl = @import("nl.zig");
 const types = @import("types.zig");
-const native_endian = @import("builtin").cpu.arch.endian();
+const native_endian = @import("builtin").target.cpu.arch.endian();
 
 pub const AddrError = error{
     NetlinkError,
@@ -97,7 +97,7 @@ fn addrHandle(sock: *nl.NetlinkSocket, link_index: i32, addr: *const types.Addr,
         // Label
         const lbl = addr.getLabel();
         if (lbl.len > 0) {
-            var label_buf: [17]u8 = [_]u8{0} ** 17;
+            var label_buf: [17]u8 = @splat(0);
             @memcpy(label_buf[0..lbl.len], lbl);
             label_buf[lbl.len] = 0;
             var label_attr = nl.RtAttr.init(std.heap.page_allocator, nl.IFA_LABEL, label_buf[0 .. lbl.len + 1]);

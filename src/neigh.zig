@@ -1,7 +1,7 @@
 const std = @import("std");
 const nl = @import("nl.zig");
 const types = @import("types.zig");
-const native_endian = @import("builtin").cpu.arch.endian();
+const native_endian = @import("builtin").target.cpu.arch.endian();
 
 pub const NeighError = error{
     NetlinkError,

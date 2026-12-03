@@ -2,7 +2,7 @@
 
 **A pure Zig netlink library for Linux network management -- by [Zoptia](https://zoptia.com)**
 
-[![Zig 0.16+](https://img.shields.io/badge/Zig-0.16%2B-f7a41d?logo=zig&logoColor=white)](https://ziglang.org)
+[![Zig 0.17+](https://img.shields.io/badge/Zig-0.17%2B-f7a41d?logo=zig&logoColor=white)](https://ziglang.org)
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 [![Linux only](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)]()
 [![CI](https://img.shields.io/badge/CI-passing-brightgreen.svg)]()
@@ -15,7 +15,8 @@
 
 ### Link Management (Network Interfaces)
 
-- `linkAdd` -- Create network interfaces (bridge, veth, vlan, dummy, bond, wireguard, and more)
+- `linkAdd` -- Create network interfaces (bridge, veth, vlan, dummy, bond, wireguard, GRE tunnels, netkit pairs, and more)
+- `linkAddTuntap` -- Create a TUN/TAP device and optionally keep its queue file descriptors
 - `linkDel` -- Delete network interfaces
 - `linkList` -- Enumerate all network interfaces with full attribute details
 - `linkByName` / `linkByIndex` -- Look up a single interface by name or kernel index
@@ -26,6 +27,7 @@
 - `linkSetARPOn` / `linkSetARPOff` -- Enable or disable ARP on an interface
 - `linkSetPromiscOn` / `linkSetPromiscOff` -- Enable or disable promiscuous mode
 - `linkSetHardwareAddr` -- Set the MAC address of an interface
+- `linkSetXdpFd` / `linkSetXdpFdWithFlags` -- Attach or detach an XDP program
 
 ### Address Management (IP Addresses)
 
@@ -41,6 +43,14 @@
 - `routeDel` -- Delete a route from the routing table
 - `routeList` -- List all routes for a given address family
 - `routeListFiltered` -- List routes filtered by interface index
+- Multipath routes (`setMultipath`), gateways of another address family (`via`), and routes through nexthop objects (`nh_id`)
+
+### Nexthop Management (Nexthop Objects)
+
+- `nexthopAdd` -- Add a nexthop object, a nexthop group, or a resilient nexthop group
+- `nexthopReplace` -- Add or replace a nexthop object
+- `nexthopDel` -- Delete a nexthop object by id
+- `nexthopList` -- List all nexthop objects and groups
 
 ### Neighbor Management (ARP / NDP)
 
@@ -49,6 +59,34 @@
 - `neighAppend` -- Append a neighbor entry
 - `neighDel` -- Delete a neighbor entry
 - `neighList` -- List all neighbor entries, filtered by interface and address family
+
+### Policy Routing Rules
+
+- `ruleAdd` / `ruleDel` -- Add or delete a rule (`ip rule`)
+- `ruleList` / `ruleListFiltered` -- List rules, optionally matching a template
+
+### Traffic Control
+
+- `qdiscAdd` / `qdiscReplace` / `qdiscChange` / `qdiscDel` / `qdiscList` -- Queueing disciplines: pfifo, bfifo, pfifo_fast, prio, tbf, htb, netem, ingress, clsact, fq, fq_codel, sfq, hfsc
+- `classAdd` / `classReplace` / `classChange` / `classDel` / `classList` -- HTB and HFSC classes
+- `filterAdd` / `filterReplace` / `filterDel` / `filterList` -- Classifiers: u32, fw, matchall, flower, bpf; with gact, mirred, bpf, police, skbedit, tunnel_key, connmark, csum, vlan, pedit and sample actions
+- `chainAdd` / `chainDel` / `chainList` -- Filter chains
+
+### Netfilter (on a `NETLINK_NETFILTER` socket)
+
+- `conntrackTableList` / `conntrackTableListByZone` / `conntrackTableFlush` -- Read and flush the connection tracking table
+- `conntrackCreate` / `conntrackUpdate` / `conntrackDelete` / `conntrackDeleteFilters` -- Manage individual flows
+- `ipsetCreate` / `ipsetDestroy` / `ipsetFlush` / `ipsetSwap` / `ipsetList` / `ipsetListAll` -- Manage IP sets
+- `ipsetAdd` / `ipsetDel` / `ipsetTest` -- Manage and test set entries
+
+### Generic Netlink and ethtool (on a `NETLINK_GENERIC` socket)
+
+- `genlFamilyGet` / `genlFamilyList` -- Resolve generic netlink families
+- `ethtool.netDevFeaturesGet` / `netDevFeaturesSet` -- Offload features
+- `ethtool.netDevRingsGet` / `netDevRingsSet` -- Ring sizes
+- `ethtool.netDevRssGet` / `netDevRssSet` -- RSS indirection table, hash key and hash function
+- `ethtool.netDevRxFlowInsert` / `netDevRxFlowDelete` / `netDevRxFlowList` / `netDevRxFlowGet` -- RX flow steering (ntuple) rules, IPv4 and IPv6
+- `ethtool.vethPeerIndex` / `ethtoolStats` -- ioctl-based helpers
 
 ## Quick Start
 
@@ -208,25 +246,27 @@ try netlink.neighAdd(&sock, &neigh);
 | Veth        | `.veth`     | `veth`        | Virtual Ethernet pair              |
 | MACVLAN     | `.macvlan`  | `macvlan`     | MAC-based virtual LAN              |
 | MACVTAP     | `.macvtap`  | `macvtap`     | MAC-based TAP                      |
-| TUN/TAP     | `.tuntap`   | `tuntap`      | TUN/TAP device                     |
+| TUN/TAP     | `.tuntap`   | `tun`         | TUN/TAP device (created via `/dev/net/tun`) |
 | VXLAN       | `.vxlan`    | `vxlan`       | Virtual Extensible LAN             |
 | IPVLAN      | `.ipvlan`   | `ipvlan`      | IP-based virtual LAN               |
 | Bond        | `.bond`     | `bond`        | Bonding (link aggregation)         |
 | Geneve      | `.geneve`   | `geneve`      | Generic Network Virtualization     |
-| GRE TAP     | `.gretap`   | `gretap`      | GRE L2 tunnel                      |
-| GRE Tunnel  | `.gretun`   | `gre`         | GRE L3 tunnel                      |
+| GRE TAP     | `.gretap`   | `gretap` / `ip6gretap` | GRE L2 tunnel (IPv6 endpoints select `ip6gretap`) |
+| GRE Tunnel  | `.gretun`   | `gre` / `ip6gre`       | GRE L3 tunnel (IPv6 endpoints select `ip6gre`) |
 | IP-in-IP    | `.iptun`    | `ipip`        | IPv4-in-IPv4 tunnel                |
 | IP6TNL      | `.ip6tnl`   | `ip6tnl`      | IPv6 tunnel                        |
 | SIT         | `.sit`      | `sit`         | IPv6-in-IPv4 tunnel                |
 | VTI         | `.vti`      | `vti`         | Virtual Tunnel Interface           |
 | VRF         | `.vrf`      | `vrf`         | Virtual Routing and Forwarding     |
 | WireGuard   | `.wireguard`| `wireguard`   | WireGuard secure tunnel            |
+| netkit      | `.netkit`   | `netkit`      | BPF-programmable device pair       |
 
 ## API Overview
 
 | Module   | Function              | Description                                    |
 |----------|-----------------------|------------------------------------------------|
 | `link`   | `linkAdd`             | Create a new network interface                 |
+| `link`   | `linkAddTuntap`       | Create a TUN/TAP device, optionally keeping its queue fds |
 | `link`   | `linkDel`             | Delete a network interface by index            |
 | `link`   | `linkList`            | List all network interfaces                    |
 | `link`   | `linkByName`          | Find an interface by name                      |
@@ -251,6 +291,10 @@ try netlink.neighAdd(&sock, &neigh);
 | `route`  | `routeDel`            | Delete a route                                 |
 | `route`  | `routeList`           | List routes by address family                  |
 | `route`  | `routeListFiltered`   | List routes filtered by interface              |
+| `nexthop`| `nexthopAdd`          | Add a nexthop object or group                  |
+| `nexthop`| `nexthopReplace`      | Add or replace a nexthop object or group       |
+| `nexthop`| `nexthopDel`          | Delete a nexthop object by id                  |
+| `nexthop`| `nexthopList`         | List nexthop objects and groups                |
 | `neigh`  | `neighAdd`            | Add a neighbor entry                           |
 | `neigh`  | `neighSet`            | Add or replace a neighbor entry                |
 | `neigh`  | `neighAppend`         | Append a neighbor entry                        |
@@ -265,7 +309,7 @@ try netlink.neighAdd(&sock, &neigh);
 
 - **Linux** -- This library uses the Linux netlink interface and is not portable to other operating systems.
 - **Root privileges** -- Most netlink operations that modify network configuration require `CAP_NET_ADMIN` or root access. Read-only operations (listing interfaces, addresses, routes, neighbors) may work without elevated privileges.
-- **Zig 0.16+** -- Built and tested with Zig 0.16. The minimum version specified in `build.zig.zon` is 0.16.0.
+- **Zig 0.17+** -- Built and tested with Zig 0.17. The minimum version specified in `build.zig.zon` is 0.17.0.
 
 ## Testing
 
@@ -279,11 +323,22 @@ Run the full test suite using the provided script:
 
 Integration tests modify network state and require root privileges. The script will automatically re-run with `sudo` if needed.
 
+To run everything as root without touching the host's network, use the virtual machine runner:
+
+```bash
+./test-vm.sh         # debug build
+./test-vm.sh safe    # ReleaseSafe build
+```
+
+It boots the host's kernel version in QEMU with an initramfs that holds the test binary, a static busybox and the kernel modules the tests need. It requires `qemu-system-x86_64`, a statically linked `busybox`, `cpio` and access to `/dev/kvm` (without KVM it falls back to slow emulation). If `/boot/vmlinuz-$(uname -r)` is not readable, it downloads the matching kernel package with `apt-get download` and unpacks it under `.zig-cache/`, or you can point `KERNEL` at an image.
+
 You can also run tests directly with Zig:
 
 ```bash
 zig build test
 ```
+
+Each newer module keeps its tests next to it (`src/tests_<module>.zig`) and can be run alone, for example `zig test src/tests_qdisc.zig`. Most tests check the wire format without touching the kernel. The conntrack integration tests run in a fresh network namespace, so they do not flush the host's connection table.
 
 ## Contributing
 

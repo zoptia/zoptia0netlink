@@ -63,13 +63,29 @@ extension patterns of the zoptia0netlink library.
 
 | File           | Lines | Role |
 |----------------|-------|------|
-| `netlink.zig`  | ~77   | Public facade; re-exports types and functions |
-| `nl.zig`       | ~690  | Socket management, message serialization/deserialization, constants |
-| `types.zig`    | ~490  | Domain types (`LinkAttrs`, `Addr`, `Route`, `Neigh`, `IPNet`, enums) |
-| `link.zig`     | ~480  | Link CRUD and flag-manipulation operations |
-| `addr.zig`     | ~215  | Address add/replace/delete/list |
-| `route.zig`    | ~210  | Route add/replace/delete/list |
-| `neigh.zig`    | ~185  | Neighbor add/set/append/delete/list |
+| `netlink.zig`  | ~95   | Public facade; re-exports types and functions |
+| `nl.zig`       | ~1090 | Socket management, message serialization/deserialization, constants |
+| `types.zig`    | ~715  | Domain types (`LinkAttrs`, `Addr`, `Route`, `Neigh`, `Nexthop`, `IPNet`, enums) |
+| `link.zig`     | ~980  | Link CRUD, type-specific link data, TUN/TAP creation, flag manipulation |
+| `addr.zig`     | ~225  | Address add/replace/delete/list |
+| `route.zig`    | ~460  | Route add/replace/delete/list, multipath and via encoding |
+| `neigh.zig`    | ~190  | Neighbor add/set/append/delete/list |
+| `nexthop.zig`  | ~225  | Nexthop object and group add/replace/delete/list |
+| `rule.zig`     | ~460  | Policy routing rules |
+| `qdisc.zig`    | ~1870 | Traffic control qdiscs and classes, handles, scheduler clock |
+| `filter.zig`   | ~2170 | Traffic control filters, actions and chains |
+| `conntrack.zig`| ~1070 | Connection tracking over `NETLINK_NETFILTER` |
+| `ipset.zig`    | ~965  | IP sets over `NETLINK_NETFILTER` |
+| `genl.zig`     | ~340  | Generic netlink family resolution and request helpers |
+| `ethtool.zig`  | ~1340 | ethtool over generic netlink and ioctl |
+
+Each of the modules from `rule.zig` down keeps its constants and types in its
+own file and its tests in `tests_<module>.zig`, which `tests.zig` imports.
+
+The domain modules expose their request builders and message parsers
+(`buildLinkAddRequest`, `parseLinkMsg`, `buildRouteRequest`, `parseRouteMsg`,
+`buildNewNexthopRequest`, `parseNexthopMsg`) so the wire format can be tested
+without a kernel.
 
 ---
 

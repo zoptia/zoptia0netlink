@@ -12,7 +12,9 @@ neighbor (ARP/NDP) entries. All operations require elevated privileges (root).
 - [Link Operations](#link-operations)
 - [Address Operations](#address-operations)
 - [Route Operations](#route-operations)
+- [Nexthop Operations](#nexthop-operations)
 - [Neighbor Operations](#neighbor-operations)
+- [Other Modules](#other-modules)
 - [Types](#types)
 - [Enums](#enums)
 - [Utility Functions](#utility-functions)
@@ -45,6 +47,22 @@ Opens a netlink socket, binds it, and reads back the kernel-assigned port ID.
   link/addr/route/neigh operations.
 - **Returns** -- A ready-to-use `NetlinkSocket`.
 - **Errors** -- `SocketError`, `BindError`, `GetSockNameFailed`.
+
+### `fromFd`
+
+```zig
+pub fn fromFd(fd: posix.fd_t) !NetlinkSocket
+```
+
+Wraps an already-open, already-bound `AF_NETLINK` socket -- for example one
+opened in another network namespace or handed over by a supervisor -- and reads
+its port ID back from the kernel. Extended ACKs and strict checking are enabled
+as in `open`.
+
+- **Ownership** -- The caller keeps the descriptor if the call fails. After a
+  successful call, `close` closes it.
+- **Errors** -- `GetSockNameFailed` if `fd` is not a socket,
+  `NotNetlinkSocket` if it is a socket of another family.
 
 ### `close`
 
@@ -101,11 +119,47 @@ Creates a new network interface.
 
 - **attrs** -- Populate `name` (via `setName`), `link_type`, and optionally
   `mtu`, `tx_qlen`, `num_tx_queues`, `num_rx_queues`, `hardware_addr`, `group`.
+  Type-specific fields (`vlan_*`, `vxlan_*`, `gre_*`, `netkit_*`, `peer`) apply
+  to the matching `link_type`.
+- **GRE** -- For `.gretap` / `.gretun`, an IPv6 `gre_local` or `gre_remote`
+  selects the `ip6gretap` / `ip6gre` kernel kinds. A non-zero `gre_ikey` or
+  `gre_okey` sets the key flag for that direction. Path MTU discovery, TTL, TOS
+  and the encapsulation settings are always sent, so `gre_pmtudisc` defaults to
+  off (the kernel default without the attribute is on). `gre_ignore_df` is sent
+  only when non-null, and the kernel accepts `true` only with `gre_pmtudisc`
+  off. `gre_flow_based` sends collect-metadata and nothing else.
+- **netkit** -- For `.netkit`, `peer` configures the second device of the pair
+  (name, MTU, queue counts, MAC, up state). A hardware address on either device
+  is only allowed with `netkit_mode = .l2`; otherwise `InvalidArgument`.
+- **TUN/TAP** -- `.tuntap` devices are created through `linkAddTuntap` and the
+  queue descriptors are closed afterwards, so `tuntap_non_persist` is rejected
+  here. `mtu` and `master_index` are applied after creation.
 - **Equivalent** -- `ip link add <name> type <type>`
 - **Errors** -- `LinkAddError` (includes `NetlinkError`, `SendFailed`,
   `ShortRead`, `WrongSenderPid`, `InvalidMessage`, `OutOfMemory`,
   `SocketError`, `GetSockNameFailed`, `Unexpected`, plus `SocketError` and
   `BindError` from `std.posix`).
+
+### `linkAddTuntap`
+
+```zig
+pub fn linkAddTuntap(attrs: *LinkAttrs, fds_out: ?[]posix.fd_t) LinkAddError!void
+```
+
+Creates a TUN/TAP device through `/dev/net/tun`. No netlink socket is involved.
+
+- **attrs** -- `name` (may be empty or a template such as `"tap%d"`),
+  `tuntap_mode` (`.tun` or `.tap`), `tuntap_flags` (0 selects the single-queue
+  or multi-queue defaults), `tuntap_queues` (0 means one queue),
+  `tuntap_owner`, `tuntap_group`, `tuntap_non_persist`. On success `attrs`
+  holds the name the kernel assigned.
+- **fds_out** -- When given, receives one descriptor per queue; they belong to
+  the caller and the slice must hold at least `tuntap_queues` entries. When
+  null, the descriptors are closed and at most 8 queues are supported.
+- **Equivalent** -- `ip tuntap add <name> mode <tun|tap>`
+- **Errors** -- `NameTooLong` for a name of 16 bytes or more (the device is not
+  created), `InvalidArgument` for a non-persistent device without `fds_out` or
+  a too-small `fds_out`, `TunOpenFailed`, `TunIoctlFailed`.
 
 ### `linkDel`
 
@@ -385,6 +439,131 @@ all routes (same as `routeList`).
 
 - **Equivalent** -- `ip route show dev <name>`
 
+### Address families, `via` and multipath
+
+`routeAdd`, `routeReplace` and `routeDel` return `FamilyMismatch` when `dst`,
+`src`, `gw` or a multipath gateway is not of the route's family. The family is
+`Route.family` if set, otherwise that of `dst`, then `gw`, then the first
+multipath gateway, then `src`.
+
+- A gateway of the other family goes in `via` (`RTA_VIA`), for example an IPv4
+  route through an IPv6 nexthop.
+- A v4-mapped gateway (`::ffff:a.b.c.d`, see `Address.toV4Mapped`) is an IPv6
+  address and is sent as a 16-byte nexthop on an IPv6 route. For a
+  gateway-only route, set `family = FAMILY_V6`. A 4-byte IPv4 gateway on an
+  IPv6 route is a `FamilyMismatch`.
+- `setMultipath` attaches up to 16 nexthops (`RTA_MULTIPATH`), each with its
+  own `link_index`, `hops` (weight minus one), `flags`, `gw` and `via`. Listed
+  routes with more nexthops are truncated to 16.
+- `nh_id` routes through a nexthop object or group created with `nexthopAdd`.
+
+---
+
+## Nexthop Operations
+
+Nexthop objects (`ip nexthop`) are shared forwarding targets that routes refer
+to by id through `Route.nh_id`.
+
+### `nexthopAdd`
+
+```zig
+pub fn nexthopAdd(sock: *NetlinkSocket, nh: *const Nexthop) NexthopError!void
+```
+
+Adds a nexthop object. An `id` of 0 lets the kernel allocate one. Set either
+`blackhole`, or `oif` with an optional `gateway`, or group members via
+`setGroup`.
+
+- **Groups** -- A group lists existing nexthop ids with weights 1-256 (0 is
+  treated as 1, larger values as 256). `group_type = NEXTHOP_GRP_TYPE_RES`
+  with `resilient` settings creates a resilient group; timers are in seconds.
+- **Equivalent** -- `ip nexthop add id <id> ...`
+- **Errors** -- `InvalidNexthop` for `resilient` without the resilient group
+  type, or a non-default group type without members; `NetlinkError` if the
+  kernel rejects the request (for example an id that already exists).
+
+### `nexthopReplace`
+
+```zig
+pub fn nexthopReplace(sock: *NetlinkSocket, nh: *const Nexthop) NexthopError!void
+```
+
+Adds the nexthop or replaces the one with the same id.
+
+- **Equivalent** -- `ip nexthop replace id <id> ...`
+
+### `nexthopDel`
+
+```zig
+pub fn nexthopDel(sock: *NetlinkSocket, nh: *const Nexthop) NexthopError!void
+```
+
+Deletes the nexthop with `nh.id`; the other fields are ignored.
+
+- **Equivalent** -- `ip nexthop del id <id>`
+
+### `nexthopList`
+
+```zig
+pub fn nexthopList(sock: *NetlinkSocket, allocator: std.mem.Allocator) ![]Nexthop
+```
+
+Lists all nexthop objects, groups included. The caller frees the slice.
+Groups with more than 32 members are truncated to 32.
+
+- **Equivalent** -- `ip nexthop show`
+
+---
+
+## Other Modules
+
+These modules are reached through their namespace on the root module (for
+example `netlink.qdisc`); the main operations are also re-exported at the top
+level. Each source file documents its functions, types and constants in
+place, and exposes its request builders and message parsers for testing.
+
+| Module | Socket protocol | Operations |
+|--------|-----------------|------------|
+| `rule` | `NETLINK_ROUTE` | `ruleAdd`, `ruleDel`, `ruleList`, `ruleListFiltered` |
+| `qdisc` | `NETLINK_ROUTE` | `qdiscAdd/Replace/Change/Del/List`, `classAdd/Replace/Change/Del/List`, handle and clock helpers |
+| `filter` | `NETLINK_ROUTE` | `filterAdd/Replace/Del/List`, `chainAdd/Del/List` |
+| `conntrack` | `NETLINK_NETFILTER` | `conntrackTableList`, `conntrackTableListByZone`, `conntrackTableFlush`, `conntrackCreate/Update/Delete`, `conntrackDeleteFilters` |
+| `ipset` | `NETLINK_NETFILTER` | `ipsetProtocol`, `ipsetCreate/Destroy/Flush/Swap`, `ipsetList`, `ipsetListAll`, `ipsetAdd/Del/Test` |
+| `genl` | `NETLINK_GENERIC` | `genlFamilyGet`, `genlFamilyList` |
+| `ethtool` | `NETLINK_GENERIC` and ioctl | features, rings and RSS get/set; RX flow rule insert/delete/list/get; `vethPeerIndex`, `ethtoolStats` |
+
+Notes that apply across them:
+
+- Open one socket per protocol: `NetlinkSocket.open(nl.NETLINK_NETFILTER)` for
+  conntrack and ipset, `NetlinkSocket.open(nl.NETLINK_GENERIC)` for genl and
+  ethtool. ethtool's netlink calls also take the family id from
+  `ethtool.ethtoolFamilyId(sock)`.
+- A request that does not fit the 4096-byte request buffer fails with
+  `RequestTooLarge` and is not sent. This limits, for example, an RSS
+  indirection table to about a thousand entries per request.
+- After a rejected request, `sock.last_errno` holds the kernel's errno and
+  `sock.lastExtAck()` its message, if it sent one.
+- Results that can be large own allocator memory and have a `deinit`
+  (`ipset.IPSetResult`, `ethtool.NetDevFeatures`, `ethtool.NetDevRss`); the
+  rest are plain values in an allocator-owned slice.
+- Inline capacities: 8 actions per filter, 32 u32 keys per selector, 16
+  multipath nexthops per route, 32 members per nexthop group. Building beyond
+  a limit is an error; listed objects beyond it are truncated.
+- Rule tunnel ids are sent as the 8-byte big-endian value and the IP protocol
+  as one byte, which is what the kernel validates; upstream sends 4 bytes for
+  each.
+
+### XDP
+
+```zig
+pub fn linkSetXdpFd(sock: *NetlinkSocket, index: i32, fd: i32) LinkAddError!void
+pub fn linkSetXdpFdWithFlags(sock: *NetlinkSocket, index: i32, fd: i32, flags: u32) LinkAddError!void
+```
+
+Attaches the XDP program behind `fd` to a link; `fd = -1` detaches. `flags`
+takes `XDP_FLAGS_*`. Listed links report the attached program in
+`LinkAttrs.xdp`.
+
 ---
 
 ## Neighbor Operations
@@ -565,10 +744,35 @@ Represents a kernel routing table entry.
 | `tos`        | `u8`            | `0`          | Type of service |
 | `flags`      | `u32`           | `0`          | Route flags |
 | `mtu`        | `u32`           | `0`          | Route MTU |
+| `expires`    | `?u32`          | `null`       | Lifetime in seconds |
+| `encap_ip6`  | `?Ip6tnlEncap`  | `null`       | IPv6 LWT tunnel encapsulation |
+| `via`        | `?Address`      | `null`       | Gateway of another address family (`RTA_VIA`) |
+| `nh_id`      | `u32`           | `0`          | Nexthop object or group id (`RTA_NH_ID`) |
 
 **Methods:**
 
 - `eql(self: *const Route, other: *const Route) bool` -- Compares link_index, dst, gw, scope, protocol, and table.
+- `setMultipath(self: *Route, nexthops: []const NexthopInfo) error{TooManyNexthops}!void` -- Sets the multipath nexthops (at most 16).
+- `getMultipath(self: *const Route) []const NexthopInfo` -- The multipath nexthops.
+
+### `Nexthop`
+
+Represents a nexthop object or group.
+
+| Field        | Type                     | Default  | Description |
+|--------------|--------------------------|----------|-------------|
+| `id`         | `u32`                    | `0`      | Nexthop id; 0 = kernel-assigned on add |
+| `blackhole`  | `bool`                   | `false`  | Drop packets |
+| `oif`        | `u32`                    | `0`      | Output interface index |
+| `gateway`    | `?Address`               | `null`   | Gateway address |
+| `protocol`   | `RouteProtocol`          | `.unspec`| Who originated the nexthop |
+| `group_type` | `u16`                    | `NEXTHOP_GRP_TYPE_MPATH` | Group type |
+| `resilient`  | `?NexthopResilientGroup` | `null`   | `buckets`, `idle_timer`, `unbalanced_timer` (seconds), and the read-only `unbalanced_time` |
+
+**Methods:**
+
+- `setGroup(self: *Nexthop, members: []const NexthopGroupMember) error{TooManyNexthops}!void` -- Sets the group members (at most 32); each has an `id` and a `weight`.
+- `getGroup(self: *const Nexthop) []const NexthopGroupMember` -- The group members.
 
 ### `Neigh`
 

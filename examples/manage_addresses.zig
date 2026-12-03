@@ -148,7 +148,7 @@ fn listAddresses(sock: *netlink.NetlinkSocket, link_index: i32, allocator: std.m
     for (addrs) |addr| {
         // Print address with prefix length
         std.debug.print("  ", .{});
-        addr.ip.format(std.io.getStdErr().writer()) catch {};
+        std.debug.print("{f}", .{addr.ip});
 
         const scope_name = switch (addr.scope) {
             0 => "global",

@@ -1,7 +1,7 @@
 const std = @import("std");
 const nl = @import("nl.zig");
 const types = @import("types.zig");
-const native_endian = @import("builtin").cpu.arch.endian();
+const native_endian = @import("builtin").target.cpu.arch.endian();
 
 pub const RouteError = error{
     NetlinkError,
@@ -17,6 +17,8 @@ pub const RouteError = error{
     SocketError,
     DumpInterrupted,
     Unexpected,
+    // Destination, source and gateway are not all of the route's family.
+    FamilyMismatch,
 };
 
 // routeAdd adds a new route.
@@ -41,24 +43,66 @@ pub fn routeDel(sock: *nl.NetlinkSocket, route: *const types.Route) RouteError!v
 }
 
 fn routeHandle(sock: *nl.NetlinkSocket, route: *const types.Route, req: *nl.NetlinkRequest) RouteError!void {
-    var family: u8 = route.family;
-    if (family == 0) {
-        if (route.dst) |dst| {
-            family = nl.getIPFamily(dst.ip);
-        } else if (route.gw) |gw| {
-            family = nl.getIPFamily(gw);
-        } else if (route.src) |src| {
-            family = nl.getIPFamily(src);
-        } else {
-            family = nl.FAMILY_V4;
-        }
+    try buildRouteRequest(req, route);
+
+    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
+    for (result) |item| std.heap.page_allocator.free(item);
+    std.heap.page_allocator.free(result);
+}
+
+// The address family of a route request: the explicit `family` if set,
+// otherwise that of the destination, gateway or source, in that order.
+// A gateway-only route can therefore be pinned to IPv6 through `family`,
+// which is how a v4-mapped gateway (::ffff:a.b.c.d) is requested.
+pub fn routeFamily(route: *const types.Route) u8 {
+    if (route.family != 0) return route.family;
+    if (route.dst) |dst| return nl.getIPFamily(dst.ip);
+    if (route.gw) |gw| return nl.getIPFamily(gw);
+    for (route.getMultipath()) |nh| {
+        if (nh.gw) |gw| return nl.getIPFamily(gw);
+    }
+    if (route.src) |src| return nl.getIPFamily(src);
+    return nl.FAMILY_V4;
+}
+
+// Encode an RTA_VIA payload: the address family as a native-endian u16
+// followed by the address bytes (4 for IPv4, 16 for IPv6).
+pub fn encodeVia(buf: *[18]u8, addr: nl.Address) []const u8 {
+    std.mem.writeInt(u16, buf[0..2], nl.getIPFamily(addr), native_endian);
+    const bytes = addr.toBytes();
+    @memcpy(buf[2..][0..bytes.len], bytes);
+    return buf[0 .. 2 + bytes.len];
+}
+
+// Decode an RTA_VIA payload. The kernel pads the attribute, so trailing bytes
+// beyond the address are ignored.
+pub fn decodeVia(data: []const u8) error{InvalidVia}!nl.Address {
+    if (data.len < 6) return error.InvalidVia;
+    const family = std.mem.readInt(u16, data[0..2], native_endian);
+    if (family == nl.FAMILY_V4) return .{ .v4 = data[2..6].* };
+    if (family == nl.FAMILY_V6) {
+        if (data.len < 18) return error.InvalidVia;
+        return .{ .v6 = data[2..18].* };
+    }
+    return error.InvalidVia;
+}
+
+// Fill `req` with the rtmsg and attributes describing `route`.
+pub fn buildRouteRequest(req: *nl.NetlinkRequest, route: *const types.Route) error{FamilyMismatch}!void {
+    const family = routeFamily(route);
+    if (route.dst) |dst| if (nl.getIPFamily(dst.ip) != family) return error.FamilyMismatch;
+    if (route.src) |src| if (nl.getIPFamily(src) != family) return error.FamilyMismatch;
+    if (route.gw) |gw| if (nl.getIPFamily(gw) != family) return error.FamilyMismatch;
+    for (route.getMultipath()) |nh| {
+        if (nh.gw) |gw| if (nl.getIPFamily(gw) != family) return error.FamilyMismatch;
     }
 
     var msg = nl.RtMsg{
         .family = family,
-        .table = @intCast(route.table & 0xFF),
-        .protocol = @intFromEnum(route.protocol),
-        .scope = @intFromEnum(route.scope),
+        // Tables that do not fit the 8-bit header field go in RTA_TABLE.
+        .table = if (route.table >= 256) nl.RT_TABLE_UNSPEC else @intCast(route.table),
+        .protocol = @backingInt(route.protocol),
+        .scope = @backingInt(route.scope),
         .type_ = route.type_,
         .flags = route.flags,
     };
@@ -69,12 +113,13 @@ fn routeHandle(sock: *nl.NetlinkSocket, route: *const types.Route, req: *nl.Netl
 
     req.addData(std.mem.asBytes(&msg));
 
-    // RTA_DST
-    if (route.dst) |dst| {
+    // RTA_DST, omitted for unreachable/blackhole/prohibit default routes
+    // (matches upstream vishvananda/netlink).
+    if (route.dst) |dst| if (!skipDstAttr(route.type_, dst.prefix_len)) {
         var dst_attr = nl.RtAttr.init(std.heap.page_allocator, nl.RTA_DST, dst.ip.toBytes());
         defer dst_attr.deinit();
         req.addRtAttr(&dst_attr);
-    }
+    };
 
     // RTA_SRC
     if (route.src) |src| {
@@ -88,6 +133,48 @@ fn routeHandle(sock: *nl.NetlinkSocket, route: *const types.Route, req: *nl.Netl
         var gw_attr = nl.RtAttr.init(std.heap.page_allocator, nl.RTA_GATEWAY, gw.toBytes());
         defer gw_attr.deinit();
         req.addRtAttr(&gw_attr);
+    }
+
+    // RTA_VIA
+    if (route.via) |via| {
+        var via_buf: [18]u8 = undefined;
+        var via_attr = nl.RtAttr.init(std.heap.page_allocator, nl.RTA_VIA, encodeVia(&via_buf, via));
+        defer via_attr.deinit();
+        req.addRtAttr(&via_attr);
+    }
+
+    // RTA_MULTIPATH: a sequence of rtnexthop headers, each followed by its
+    // own attributes.
+    if (route.multipath_len > 0) {
+        var mp_buf: [types.max_multipath * 56]u8 = undefined;
+        var mp_off: u32 = 0;
+        for (route.getMultipath()) |nh| {
+            const start = mp_off;
+            mp_off += @sizeOf(nl.RtNexthop);
+            if (nh.gw) |gw| mp_off = appendAttr(&mp_buf, mp_off, nl.RTA_GATEWAY, gw.toBytes());
+            if (nh.via) |via| {
+                var via_buf: [18]u8 = undefined;
+                mp_off = appendAttr(&mp_buf, mp_off, nl.RTA_VIA, encodeVia(&via_buf, via));
+            }
+            const hdr = nl.RtNexthop{
+                .len = @intCast(mp_off - start),
+                .flags = nh.flags,
+                .hops = nh.hops,
+                .ifindex = nh.link_index,
+            };
+            @memcpy(mp_buf[start..][0..@sizeOf(nl.RtNexthop)], std.mem.asBytes(&hdr));
+        }
+        var mp_attr = nl.RtAttr.init(std.heap.page_allocator, nl.RTA_MULTIPATH, mp_buf[0..mp_off]);
+        defer mp_attr.deinit();
+        req.addRtAttr(&mp_attr);
+    }
+
+    // RTA_NH_ID
+    if (route.nh_id != 0) {
+        const val = nl.uint32Attr(route.nh_id);
+        var nh_attr = nl.RtAttr.init(std.heap.page_allocator, nl.RTA_NH_ID, &val);
+        defer nh_attr.deinit();
+        req.addRtAttr(&nh_attr);
     }
 
     // RTA_OIF
@@ -135,10 +222,51 @@ fn routeHandle(sock: *nl.NetlinkSocket, route: *const types.Route, req: *nl.Netl
         defer encap_attr.deinit();
         req.addRtAttr(&encap_attr);
     }
+}
 
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+fn appendAttr(buf: []u8, off: u32, attr_type: u16, data: []const u8) u32 {
+    var a = nl.RtAttr.init(std.heap.page_allocator, attr_type, data);
+    defer a.deinit();
+    return off + nl.rtaAlign(a.serialize(buf[off..]));
+}
+
+// Decode an RTA_MULTIPATH payload into the route's inline nexthop list.
+// Nexthops beyond types.max_multipath are dropped.
+fn parseMultipath(data: []const u8, route: *types.Route) void {
+    var rest = data;
+    route.multipath_len = 0;
+    while (rest.len >= @sizeOf(nl.RtNexthop) and route.multipath_len < types.max_multipath) {
+        const hdr = nl.bytesAsValue(nl.RtNexthop, rest);
+        if (hdr.len < @sizeOf(nl.RtNexthop) or hdr.len > rest.len) return;
+
+        var info = types.NexthopInfo{
+            .link_index = hdr.ifindex,
+            .hops = hdr.hops,
+            .flags = hdr.flags,
+        };
+        var iter = nl.parseAttrs(rest[@sizeOf(nl.RtNexthop)..hdr.len]);
+        while (iter.next()) |attr| {
+            switch (attr.type_) {
+                nl.RTA_GATEWAY => info.gw = nl.Address.fromSlice(attr.data) catch null,
+                nl.RTA_VIA => info.via = decodeVia(attr.data) catch null,
+                else => {},
+            }
+        }
+        route.multipath[route.multipath_len] = info;
+        route.multipath_len += 1;
+
+        const advance = nl.rtaAlign(hdr.len);
+        if (advance >= rest.len) return;
+        rest = rest[advance..];
+    }
+}
+
+// Whether RTA_DST must be left out of a route request: a zero-length
+// destination on an unreachable, blackhole or prohibit route.
+pub fn skipDstAttr(route_type: u8, dst_len: u8) bool {
+    return dst_len == 0 and (route_type == nl.RTN_UNREACHABLE or
+        route_type == nl.RTN_BLACKHOLE or
+        route_type == nl.RTN_PROHIBIT);
 }
 
 // routeList gets a list of routes.
@@ -263,7 +391,8 @@ fn decodeIp6tnlEncap(data: []const u8) types.Ip6tnlEncap {
     return encap;
 }
 
-fn parseRouteMsg(data: []const u8) types.Route {
+// Decode an RTM_NEWROUTE payload (rtmsg followed by attributes).
+pub fn parseRouteMsg(data: []const u8) types.Route {
     var route = types.Route{};
 
     if (data.len < @sizeOf(nl.RtMsg)) return route;
@@ -271,8 +400,8 @@ fn parseRouteMsg(data: []const u8) types.Route {
     var msg_buf: nl.RtMsg = undefined;
     @memcpy(std.mem.asBytes(&msg_buf), data[0..@sizeOf(nl.RtMsg)]);
     const msg = &msg_buf;
-    route.scope = @enumFromInt(msg.scope);
-    route.protocol = @enumFromInt(msg.protocol);
+    route.scope = @fromBackingInt(@intCast(msg.scope));
+    route.protocol = @fromBackingInt(@intCast(msg.protocol));
     route.type_ = msg.type_;
     route.tos = msg.tos;
     route.flags = msg.flags;
@@ -305,6 +434,15 @@ fn parseRouteMsg(data: []const u8) types.Route {
             },
             nl.RTA_EXPIRES => {
                 if (attr.data.len >= 4) route.expires = nl.readUint32(attr.data);
+            },
+            nl.RTA_VIA => {
+                route.via = decodeVia(attr.data) catch null;
+            },
+            nl.RTA_NH_ID => {
+                if (attr.data.len >= 4) route.nh_id = nl.readUint32(attr.data);
+            },
+            nl.RTA_MULTIPATH => {
+                parseMultipath(attr.data, &route);
             },
             nl.RTA_ENCAP_TYPE => {
                 // Captured for later use; actual decode happens on RTA_ENCAP.

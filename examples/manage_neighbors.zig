@@ -126,13 +126,11 @@ fn listNeighbors(sock: *netlink.NetlinkSocket, link_index: i32, allocator: std.m
         return;
     }
 
-    const writer = std.io.getStdErr().writer();
-
     for (neighs) |neigh| {
         std.debug.print("  ", .{});
 
         // IP address
-        neigh.ip.format(writer) catch {};
+        std.debug.print("{f}", .{neigh.ip});
 
         // MAC address
         if (neigh.hardware_addr) |hw| {

@@ -2,7 +2,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const posix = std.posix;
 const mem = std.mem;
-const native_endian = @import("builtin").cpu.arch.endian();
+const native_endian = @import("builtin").target.cpu.arch.endian();
 
 pub const FAMILY_ALL: u8 = linux.AF.UNSPEC;
 pub const FAMILY_V4: u8 = linux.AF.INET;
@@ -15,6 +15,7 @@ pub const PID_KERNEL: u32 = 0;
 pub const NETLINK_ROUTE: u32 = 0;
 pub const NETLINK_XFRM: u32 = 6;
 pub const NETLINK_NETFILTER: u32 = 12;
+pub const NETLINK_GENERIC: u32 = 16;
 pub const NETLINK_GET_STRICT_CHK: u32 = 12;
 pub const NETLINK_EXT_ACK: u32 = 11;
 pub const SOL_NETLINK: u32 = 270;
@@ -65,6 +66,18 @@ pub const RTM_GETRULE: u16 = 34;
 pub const RTM_NEWQDISC: u16 = 36;
 pub const RTM_DELQDISC: u16 = 37;
 pub const RTM_GETQDISC: u16 = 38;
+pub const RTM_NEWTCLASS: u16 = 40;
+pub const RTM_DELTCLASS: u16 = 41;
+pub const RTM_GETTCLASS: u16 = 42;
+pub const RTM_NEWTFILTER: u16 = 44;
+pub const RTM_DELTFILTER: u16 = 45;
+pub const RTM_GETTFILTER: u16 = 46;
+pub const RTM_NEWCHAIN: u16 = 100;
+pub const RTM_DELCHAIN: u16 = 101;
+pub const RTM_GETCHAIN: u16 = 102;
+pub const RTM_NEWNEXTHOP: u16 = 104;
+pub const RTM_DELNEXTHOP: u16 = 105;
+pub const RTM_GETNEXTHOP: u16 = 106;
 
 // IFLA attribute types
 pub const IFLA_UNSPEC: u16 = 0;
@@ -176,6 +189,61 @@ pub const IFLA_GRE_ENCAP_DPORT: u16 = 17;
 pub const IFLA_GRE_COLLECT_METADATA: u16 = 18;
 pub const IFLA_GRE_IGNORE_DF: u16 = 19;
 
+// XDP attributes nested in IFLA_XDP.
+pub const IFLA_XDP_FD: u16 = 1;
+pub const IFLA_XDP_ATTACHED: u16 = 2;
+pub const IFLA_XDP_FLAGS: u16 = 3;
+pub const IFLA_XDP_PROG_ID: u16 = 4;
+
+// XDP attach flags (IFLA_XDP_FLAGS).
+pub const XDP_FLAGS_UPDATE_IF_NOEXIST: u32 = 1 << 0;
+pub const XDP_FLAGS_SKB_MODE: u32 = 1 << 1;
+pub const XDP_FLAGS_DRV_MODE: u32 = 1 << 2;
+pub const XDP_FLAGS_HW_MODE: u32 = 1 << 3;
+pub const XDP_FLAGS_REPLACE: u32 = 1 << 4;
+
+// GRE header flag carried in IFLA_GRE_IFLAGS / IFLA_GRE_OFLAGS (host order
+// value; the attributes themselves are big-endian on the wire).
+pub const GRE_KEY: u16 = 0x2000;
+
+// netkit-specific attributes (kind "netkit").
+pub const IFLA_NETKIT_UNSPEC: u16 = 0;
+pub const IFLA_NETKIT_PEER_INFO: u16 = 1;
+pub const IFLA_NETKIT_PRIMARY: u16 = 2;
+pub const IFLA_NETKIT_POLICY: u16 = 3;
+pub const IFLA_NETKIT_PEER_POLICY: u16 = 4;
+pub const IFLA_NETKIT_MODE: u16 = 5;
+pub const IFLA_NETKIT_SCRUB: u16 = 6;
+pub const IFLA_NETKIT_PEER_SCRUB: u16 = 7;
+pub const IFLA_NETKIT_HEADROOM: u16 = 8;
+pub const IFLA_NETKIT_TAILROOM: u16 = 9;
+
+// TUN/TAP attributes reported by the kernel (kind "tun", read-only).
+pub const IFLA_TUN_UNSPEC: u16 = 0;
+pub const IFLA_TUN_OWNER: u16 = 1;
+pub const IFLA_TUN_GROUP: u16 = 2;
+pub const IFLA_TUN_TYPE: u16 = 3;
+pub const IFLA_TUN_PI: u16 = 4;
+pub const IFLA_TUN_VNET_HDR: u16 = 5;
+pub const IFLA_TUN_PERSIST: u16 = 6;
+pub const IFLA_TUN_MULTI_QUEUE: u16 = 7;
+pub const IFLA_TUN_NUM_QUEUES: u16 = 8;
+pub const IFLA_TUN_NUM_DISABLED_QUEUES: u16 = 9;
+
+// TUNSETIFF flags.
+pub const IFF_TUN: u16 = 0x0001;
+pub const IFF_TAP: u16 = 0x0002;
+pub const IFF_MULTI_QUEUE: u16 = 0x0100;
+pub const IFF_NO_PI: u16 = 0x1000;
+pub const IFF_ONE_QUEUE: u16 = 0x2000;
+pub const IFF_VNET_HDR: u16 = 0x4000;
+pub const IFF_TUN_EXCL: u16 = 0x8000;
+pub const TUNTAP_DEFAULTS: u16 = IFF_TUN_EXCL | IFF_ONE_QUEUE;
+pub const TUNTAP_MULTI_QUEUE_DEFAULTS: u16 = IFF_MULTI_QUEUE | IFF_NO_PI;
+
+// Kernel limit on interface name length, including the trailing NUL.
+pub const IFNAMSIZ: usize = 16;
+
 // VXLAN-specific attributes (kind "vxlan").
 pub const IFLA_VXLAN_UNSPEC: u16 = 0;
 pub const IFLA_VXLAN_ID: u16 = 1;
@@ -248,6 +316,32 @@ pub const RTA_ENCAP_TYPE: u16 = 21;
 pub const RTA_ENCAP: u16 = 22;
 pub const RTA_EXPIRES: u16 = 23;
 pub const RTA_NH_ID: u16 = 30;
+
+// Nexthop object attributes (RTM_*NEXTHOP).
+pub const NHA_UNSPEC: u16 = 0;
+pub const NHA_ID: u16 = 1;
+pub const NHA_GROUP: u16 = 2;
+pub const NHA_GROUP_TYPE: u16 = 3;
+pub const NHA_BLACKHOLE: u16 = 4;
+pub const NHA_OIF: u16 = 5;
+pub const NHA_GATEWAY: u16 = 6;
+pub const NHA_ENCAP_TYPE: u16 = 7;
+pub const NHA_ENCAP: u16 = 8;
+pub const NHA_GROUPS: u16 = 9;
+pub const NHA_MASTER: u16 = 10;
+pub const NHA_FDB: u16 = 11;
+pub const NHA_RES_GROUP: u16 = 12;
+pub const NHA_RES_BUCKET: u16 = 13;
+
+// Nested attributes of NHA_RES_GROUP.
+pub const NHA_RES_GROUP_BUCKETS: u16 = 1;
+pub const NHA_RES_GROUP_IDLE_TIMER: u16 = 2;
+pub const NHA_RES_GROUP_UNBALANCED_TIMER: u16 = 3;
+pub const NHA_RES_GROUP_UNBALANCED_TIME: u16 = 4;
+
+// Nexthop group types (NHA_GROUP_TYPE).
+pub const NEXTHOP_GRP_TYPE_MPATH: u16 = 0;
+pub const NEXTHOP_GRP_TYPE_RES: u16 = 1;
 
 // LWT tunnel encapsulation types (RTA_ENCAP_TYPE values).
 pub const LWTUNNEL_ENCAP_NONE: u16 = 0;
@@ -328,7 +422,12 @@ pub const RTN_UNSPEC: u8 = 0;
 pub const RTN_UNICAST: u8 = 1;
 pub const RTN_LOCAL: u8 = 2;
 pub const RTN_BROADCAST: u8 = 3;
+pub const RTN_BLACKHOLE: u8 = 6;
 pub const RTN_UNREACHABLE: u8 = 7;
+pub const RTN_PROHIBIT: u8 = 8;
+
+// rtnexthop flags.
+pub const RTNH_F_ONLINK: u8 = 4;
 
 // Route table
 pub const RT_TABLE_UNSPEC: u8 = 0;
@@ -402,6 +501,58 @@ pub const RtAttrHdr = extern struct {
     type_: u16,
 };
 
+// struct tcmsg: fixed header of traffic-control messages (qdisc, class,
+// filter, chain).
+pub const TcMsg = extern struct {
+    family: u8 = 0,
+    pad: [3]u8 = @splat(0),
+    ifindex: i32 = 0,
+    handle: u32 = 0,
+    parent: u32 = 0,
+    info: u32 = 0,
+};
+
+// struct nfgenmsg: fixed header of netfilter netlink messages. res_id is
+// big-endian on the wire.
+pub const NfGenMsg = extern struct {
+    family: u8 = 0,
+    version: u8 = 0,
+    res_id: u16 = 0,
+};
+
+// struct genlmsghdr: fixed header of generic netlink messages.
+pub const GenlMsgHdr = extern struct {
+    cmd: u8 = 0,
+    version: u8 = 0,
+    reserved: u16 = 0,
+};
+
+// struct nhmsg: fixed header of RTM_*NEXTHOP messages.
+pub const NhMsg = extern struct {
+    family: u8 = 0,
+    scope: u8 = 0,
+    protocol: u8 = 0,
+    resvd: u8 = 0,
+    flags: u32 = 0,
+};
+
+// struct rtnexthop: header of each entry inside RTA_MULTIPATH.
+pub const RtNexthop = extern struct {
+    len: u16 = 0,
+    flags: u8 = 0,
+    hops: u8 = 0,
+    ifindex: i32 = 0,
+};
+
+// struct nexthop_grp: one entry of NHA_GROUP. The weight on the wire is the
+// real weight minus one.
+pub const NexthopGrp = extern struct {
+    id: u32 = 0,
+    weight: u8 = 0,
+    weight_high: u8 = 0,
+    resvd2: u16 = 0,
+};
+
 pub const IfaCacheInfo = extern struct {
     prefered: u32 = 0,
     valid: u32 = 0,
@@ -473,6 +624,34 @@ pub const Address = union(enum) {
         }
     }
 
+    const v4_mapped_prefix = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+
+    // True for an IPv6 address of the form ::ffff:a.b.c.d.
+    pub fn isV4Mapped(self: Address) bool {
+        return switch (self) {
+            .v4 => false,
+            .v6 => |a| std.mem.eql(u8, a[0..12], &v4_mapped_prefix),
+        };
+    }
+
+    // The IPv6 form of the address: an IPv4 address becomes ::ffff:a.b.c.d,
+    // an IPv6 address is returned unchanged.
+    pub fn toV4Mapped(self: Address) Address {
+        return switch (self) {
+            .v4 => |a| .{ .v6 = v4_mapped_prefix ++ a },
+            .v6 => self,
+        };
+    }
+
+    // The IPv4 form of a v4-mapped IPv6 address; other addresses are returned
+    // unchanged.
+    pub fn unmapV4(self: Address) Address {
+        return switch (self) {
+            .v4 => self,
+            .v6 => |a| if (self.isV4Mapped()) .{ .v4 = a[12..16].* } else self,
+        };
+    }
+
     pub fn isZero(self: *const Address) bool {
         const bytes = self.toBytes();
         for (bytes) |b| {
@@ -495,6 +674,9 @@ pub const NetlinkSocket = struct {
     // Whether the kernel honored NETLINK_GET_STRICT_CHK (best-effort; falls back
     // to userspace filtering on older kernels).
     strict_check: bool = false,
+    // The errno (positive) of the most recent request the kernel rejected,
+    // or 0 if the last request succeeded.
+    last_errno: u32 = 0,
 
     pub fn open(protocol: u32) !NetlinkSocket {
         const sock_rc = linux.socket(
@@ -521,6 +703,25 @@ pub const NetlinkSocket = struct {
         if (rc != 0) return error.GetSockNameFailed;
         sa.pid = bound_sa.pid;
 
+        return fromBoundFd(fd, sa);
+    }
+
+    // Wrap an already-open, already-bound AF_NETLINK socket, for example one
+    // opened in another network namespace or received from a supervisor. The
+    // port id is read back from the socket. The caller keeps ownership until
+    // this returns successfully; afterwards `close` closes the fd.
+    pub fn fromFd(fd: posix.fd_t) !NetlinkSocket {
+        var bound_sa: linux.sockaddr.nl = undefined;
+        var sa_len: u32 = @sizeOf(linux.sockaddr.nl);
+        const rc = linux.getsockname(fd, @ptrCast(&bound_sa), &sa_len);
+        if (linux.errno(rc) != .SUCCESS) return error.GetSockNameFailed;
+        if (sa_len < @sizeOf(linux.sockaddr.nl) or bound_sa.family != linux.AF.NETLINK) {
+            return error.NotNetlinkSocket;
+        }
+        return fromBoundFd(fd, .{ .pid = bound_sa.pid, .groups = 0 });
+    }
+
+    fn fromBoundFd(fd: posix.fd_t, sa: linux.sockaddr.nl) NetlinkSocket {
         var sock: NetlinkSocket = .{
             .fd = fd,
             .sa = sa,
@@ -681,6 +882,9 @@ pub const NetlinkRequest = struct {
     hdr: NlMsgHdr,
     data_buf: [4096]u8 = undefined,
     data_len: u32 = 0,
+    // Set when a payload or attribute did not fit the buffer. Such a request
+    // is incomplete and is refused instead of being sent.
+    overflowed: bool = false,
 
     pub fn init(msg_type: u16, flags: u16) NetlinkRequest {
         return .{
@@ -695,12 +899,21 @@ pub const NetlinkRequest = struct {
     }
 
     pub fn addData(self: *NetlinkRequest, data: []const u8) void {
+        if (data.len > self.data_buf.len - self.data_len) {
+            self.overflowed = true;
+            return;
+        }
         @memcpy(self.data_buf[self.data_len..][0..data.len], data);
         self.data_len += @intCast(data.len);
     }
 
     pub fn addRtAttr(self: *NetlinkRequest, attr: *const RtAttr) void {
+        // serialize writes nothing and returns 0 when the attribute does not fit.
         const len = attr.serialize(self.data_buf[self.data_len..]);
+        if (len == 0) {
+            self.overflowed = true;
+            return;
+        }
         self.data_len += rtaAlign(len);
     }
 
@@ -737,6 +950,7 @@ pub const NetlinkRequest = struct {
     }
 
     fn executeOnce(self: *NetlinkRequest, sock: *NetlinkSocket, allocator: std.mem.Allocator) ![][]u8 {
+        if (self.overflowed) return error.RequestTooLarge;
         self.hdr.seq = sock.getNextSeq();
         self.hdr.pid = sock.sa.pid;
 
@@ -759,7 +973,9 @@ pub const NetlinkRequest = struct {
 
             var offset: usize = 0;
             while (offset + @sizeOf(NlMsgHdr) <= recv.len) {
-                const hdr: *const NlMsgHdr = @ptrCast(@alignCast(&recv_buf[offset]));
+                // Copy the header out: the receive buffer has no alignment guarantee.
+                const hdr = bytesAsValue(NlMsgHdr, recv_buf[offset..]);
+                if (hdr.len < @sizeOf(NlMsgHdr)) return error.InvalidMessage;
 
                 if (hdr.seq != self.hdr.seq) {
                     offset += nlmsgAlign(hdr.len);
@@ -781,6 +997,7 @@ pub const NetlinkRequest = struct {
                     if (hdr.len < @sizeOf(NlMsgHdr) + 4) return error.InvalidMessage;
                     const err_bytes = recv_buf[offset + @sizeOf(NlMsgHdr) ..][0..4];
                     const errno: i32 = @bitCast(std.mem.readInt(u32, err_bytes, native_endian));
+                    sock.last_errno = if (errno < 0) @intCast(-errno) else 0;
                     if (errno == 0) {
                         sock.extack_len = 0;
                         return try results.toOwnedSlice(allocator);
@@ -827,7 +1044,7 @@ fn parseExtAck(sock: *NetlinkSocket, msg: []const u8, flags: u16) void {
     // Unless the kernel set NLM_F_CAPPED, the original request header follows.
     if (flags & NLM_F_CAPPED == 0) {
         if (off + @sizeOf(NlMsgHdr) > msg.len) return;
-        const orig: *const NlMsgHdr = @ptrCast(@alignCast(&msg[off]));
+        const orig = bytesAsValue(NlMsgHdr, msg[off..]);
         const orig_payload = nlmsgAlign(orig.len);
         if (off + orig_payload > msg.len) {
             off = msg.len;
@@ -898,6 +1115,12 @@ pub fn uint16AttrBE(val: u16) [2]u8 {
     return buf;
 }
 
+pub fn uint32AttrBE(val: u32) [4]u8 {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, val, .big);
+    return buf;
+}
+
 pub fn uint8Attr(val: u8) [1]u8 {
     return .{val};
 }
@@ -912,11 +1135,6 @@ pub fn readUint16(data: []const u8) u16 {
 
 pub fn readInt32(data: []const u8) i32 {
     return @bitCast(readUint32(data));
-}
-
-pub fn zeroTerminated(s: []const u8) []const u8 {
-    // caller ensures the buffer has a trailing zero
-    return s;
 }
 
 pub fn asBytes(comptime T: type, val: *const T) []const u8 {

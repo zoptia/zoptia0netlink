@@ -87,7 +87,7 @@ pub const LinkAttrs = struct {
     index: i32 = 0,
     mtu: u32 = 0,
     tx_qlen: i32 = -1,
-    name: [16]u8 = [_]u8{0} ** 16,
+    name: [16]u8 = @splat(0),
     name_len: u8 = 0,
     hardware_addr: ?[6]u8 = null,
     flags: u32 = 0,
@@ -105,14 +105,17 @@ pub const LinkAttrs = struct {
     net_ns_id: i32 = -1,
     promisc: u32 = 0,
     allmulti: u32 = 0,
-    alias: [256]u8 = [_]u8{0} ** 256,
+    alias: [256]u8 = @splat(0),
     alias_len: u8 = 0,
     link_type: LinkType = .device,
-    encap_type: [32]u8 = [_]u8{0} ** 32,
+    encap_type: [32]u8 = @splat(0),
     encap_type_len: u8 = 0,
     // Generic IFLA_HEADROOM / IFLA_TAILROOM (query-only).
     headroom: u16 = 0,
     tailroom: u16 = 0,
+
+    // XDP program state (query-only); null when the kernel reports none.
+    xdp: ?LinkXdp = null,
 
     // VLAN-specific (used when link_type == .vlan).
     vlan_id: u16 = 0,
@@ -120,8 +123,57 @@ pub const LinkAttrs = struct {
     vlan_flags: u32 = 0,
     vlan_flags_mask: u32 = 0,
 
-    // GRE-specific (used for gretap/gretun).
+    // GRE-specific (used for gretap/gretun). An IPv6 local or remote address
+    // selects the ip6gretap/ip6gre kernel kinds. Keys, flags, ports and
+    // flowinfo are in host byte order.
+    gre_local: ?nl.Address = null,
+    gre_remote: ?nl.Address = null,
+    gre_ikey: u32 = 0,
+    gre_okey: u32 = 0,
+    gre_iflags: u16 = 0,
+    gre_oflags: u16 = 0,
+    // Index of the underlying device (IFLA_GRE_LINK).
+    gre_link: u32 = 0,
+    gre_ttl: u8 = 0,
+    gre_tos: u8 = 0,
+    gre_pmtudisc: u8 = 0,
+    gre_encap_type: u16 = 0,
+    gre_encap_flags: u16 = 0,
+    gre_encap_sport: u16 = 0,
+    gre_encap_dport: u16 = 0,
+    // Collect-metadata mode; no other GRE attribute is sent when set.
+    gre_flow_based: bool = false,
+    // null = attribute not sent, so an existing value is left alone. The
+    // kernel only accepts true with path MTU discovery disabled.
     gre_ignore_df: ?bool = null,
+    // ip6gre/ip6gretap only: traffic class and flow label (IFLA_GRE_FLOWINFO)
+    // and IP6_TNL_F_* flags (IFLA_GRE_FLAGS). The kernel reports its internal
+    // capability bits too, so tnl_flags may read back with extra bits.
+    gre_flowinfo: u32 = 0,
+    gre_tnl_flags: u32 = 0,
+
+    // netkit-specific (used when link_type == .netkit).
+    netkit_mode: NetkitMode = .l3,
+    netkit_policy: NetkitPolicy = .forward,
+    netkit_peer_policy: NetkitPolicy = .forward,
+    netkit_scrub: NetkitScrub = .default,
+    netkit_peer_scrub: NetkitScrub = .default,
+    netkit_headroom: u16 = 0,
+    netkit_tailroom: u16 = 0,
+    // Query-only: whether this is the primary device of the pair.
+    netkit_primary: bool = false,
+    // Peer device settings applied on creation (netkit).
+    peer: ?PeerAttrs = null,
+
+    // TUN/TAP-specific (used when link_type == .tuntap).
+    tuntap_mode: TuntapMode = .tun,
+    // TUNSETIFF flags without the mode bit; 0 selects the defaults.
+    tuntap_flags: u16 = 0,
+    // Number of queues; 0 creates a single-queue device.
+    tuntap_queues: u16 = 0,
+    tuntap_owner: ?u32 = null,
+    tuntap_group: ?u32 = null,
+    tuntap_non_persist: bool = false,
 
     // VXLAN-specific.
     vxlan_id: u32 = 0,
@@ -138,9 +190,75 @@ pub const LinkAttrs = struct {
         self.name_len = @intCast(len);
     }
 
+    // Like setName, but fails instead of truncating a name the kernel cannot
+    // hold (more than IFNAMSIZ-1 bytes).
+    pub fn setNameChecked(self: *LinkAttrs, name: []const u8) error{NameTooLong}!void {
+        if (name.len >= self.name.len) return error.NameTooLong;
+        self.setName(name);
+    }
+
     pub fn getAlias(self: *const LinkAttrs) []const u8 {
         return self.alias[0..self.alias_len];
     }
+};
+
+// LinkXdp describes the XDP program attached to a link.
+pub const LinkXdp = struct {
+    attached: bool = false,
+    // How the program is attached: 0 none, 1 driver, 2 generic (skb),
+    // 3 hardware offload, 4 several modes at once.
+    attach_mode: u8 = 0,
+    flags: u32 = 0,
+    prog_id: u32 = 0,
+};
+
+// PeerAttrs describes the peer device created together with a paired link.
+pub const PeerAttrs = struct {
+    name: [16]u8 = @splat(0),
+    name_len: u8 = 0,
+    mtu: u32 = 0,
+    num_tx_queues: u32 = 0,
+    num_rx_queues: u32 = 0,
+    gso_max_segs: u32 = 0,
+    gso_max_size: u32 = 0,
+    hardware_addr: ?[6]u8 = null,
+    // Bring the peer up on creation.
+    up: bool = false,
+
+    pub fn getName(self: *const PeerAttrs) []const u8 {
+        return self.name[0..self.name_len];
+    }
+
+    pub fn setName(self: *PeerAttrs, name: []const u8) void {
+        const len = @min(name.len, self.name.len - 1);
+        @memcpy(self.name[0..len], name[0..len]);
+        self.name[len] = 0;
+        self.name_len = @intCast(len);
+    }
+};
+
+pub const NetkitMode = enum(u32) {
+    l2 = 0,
+    l3 = 1,
+    _,
+};
+
+pub const NetkitPolicy = enum(u32) {
+    forward = 0,
+    blackhole = 2,
+    _,
+};
+
+pub const NetkitScrub = enum(u32) {
+    none = 0,
+    default = 1,
+    _,
+};
+
+pub const TuntapMode = enum(u16) {
+    tun = nl.IFF_TUN,
+    tap = nl.IFF_TAP,
+    _,
 };
 
 // LinkType identifies the type of a link.
@@ -166,6 +284,7 @@ pub const LinkType = enum {
     vti,
     vrf,
     wireguard,
+    netkit,
     generic,
 
     pub fn toString(self: LinkType) []const u8 {
@@ -191,6 +310,7 @@ pub const LinkType = enum {
             .vti => "vti",
             .vrf => "vrf",
             .wireguard => "wireguard",
+            .netkit => "netkit",
             .generic => "generic",
         };
     }
@@ -218,6 +338,11 @@ pub const LinkType = enum {
             .{ "vti", .vti },
             .{ "vrf", .vrf },
             .{ "wireguard", .wireguard },
+            .{ "netkit", .netkit },
+            // Kinds the kernel reports that map onto an existing type.
+            .{ "tun", .tuntap },
+            .{ "ip6gretap", .gretap },
+            .{ "ip6gre", .gretun },
         });
         return map.get(s) orelse .generic;
     }
@@ -227,7 +352,7 @@ pub const LinkType = enum {
 pub const Addr = struct {
     ip: nl.Address,
     prefix_len: u8,
-    label: [16]u8 = [_]u8{0} ** 16,
+    label: [16]u8 = @splat(0),
     label_len: u8 = 0,
     flags: u32 = 0,
     scope: u8 = 0,
@@ -278,8 +403,10 @@ pub const IPNet = struct {
         const addr_bytes = addr.toBytes();
         if (self_bytes.len != addr_bytes.len) return false;
 
-        const full_bytes = self.prefix_len / 8;
-        const rem_bits = self.prefix_len % 8;
+        // A prefix longer than the address means the whole address.
+        const prefix_len = @min(@as(usize, self.prefix_len), self_bytes.len * 8);
+        const full_bytes = prefix_len / 8;
+        const rem_bits = prefix_len % 8;
 
         var i: usize = 0;
         while (i < full_bytes) : (i += 1) {
@@ -306,6 +433,20 @@ pub const Ip6tnlEncap = struct {
     flags: u16 = 0,
 };
 
+// Maximum number of RTA_MULTIPATH nexthops a Route carries inline.
+pub const max_multipath = 16;
+
+// NexthopInfo is one nexthop of a multipath route.
+pub const NexthopInfo = struct {
+    link_index: i32 = 0,
+    // Weight minus one, as the kernel stores it.
+    hops: u8 = 0,
+    flags: u8 = 0,
+    gw: ?nl.Address = null,
+    // Gateway of a different address family than the route (RTA_VIA).
+    via: ?nl.Address = null,
+};
+
 // Route represents a netlink route.
 pub const Route = struct {
     link_index: i32 = 0,
@@ -325,6 +466,24 @@ pub const Route = struct {
     expires: ?u32 = null,
     // LWT IP6 tunnel encapsulation; null = not set.
     encap_ip6: ?Ip6tnlEncap = null,
+    // Gateway of a different address family than the route (RTA_VIA), for
+    // example an IPv4 route through an IPv6 nexthop.
+    via: ?nl.Address = null,
+    // Id of a nexthop object or group to route through (RTA_NH_ID); 0 = unset.
+    nh_id: u32 = 0,
+    // Multipath nexthops (RTA_MULTIPATH); use setMultipath/getMultipath.
+    multipath: [max_multipath]NexthopInfo = @splat(.{}),
+    multipath_len: u8 = 0,
+
+    pub fn getMultipath(self: *const Route) []const NexthopInfo {
+        return self.multipath[0..self.multipath_len];
+    }
+
+    pub fn setMultipath(self: *Route, nexthops: []const NexthopInfo) error{TooManyNexthops}!void {
+        if (nexthops.len > max_multipath) return error.TooManyNexthops;
+        @memcpy(self.multipath[0..nexthops.len], nexthops);
+        self.multipath_len = @intCast(nexthops.len);
+    }
 
     pub fn eql(self: *const Route, other: *const Route) bool {
         var dst_eq = false;
@@ -348,8 +507,54 @@ pub const Route = struct {
         return self.link_index == other.link_index and
             dst_eq and gw_eq and
             self.scope == other.scope and
-            @intFromEnum(self.protocol) == @intFromEnum(other.protocol) and
+            @backingInt(self.protocol) == @backingInt(other.protocol) and
             self.table == other.table;
+    }
+};
+
+// Maximum number of members a Nexthop group carries inline.
+pub const max_nexthop_group = 32;
+
+// NexthopGroupMember is one member of a nexthop group.
+pub const NexthopGroupMember = struct {
+    // Id of an existing nexthop to include in the group.
+    id: u32 = 0,
+    // Relative weight, 1-256. Zero is treated as 1.
+    weight: u16 = 0,
+};
+
+// NexthopResilientGroup configures a resilient nexthop group. Timers are in
+// seconds.
+pub const NexthopResilientGroup = struct {
+    buckets: u16 = 0,
+    idle_timer: u32 = 0,
+    unbalanced_timer: u32 = 0,
+    // Query-only: how long the group has been unbalanced.
+    unbalanced_time: u64 = 0,
+};
+
+// Nexthop represents a nexthop object (`ip nexthop`).
+pub const Nexthop = struct {
+    // 0 lets the kernel pick an id on creation.
+    id: u32 = 0,
+    blackhole: bool = false,
+    oif: u32 = 0,
+    gateway: ?nl.Address = null,
+    protocol: RouteProtocol = .unspec,
+    // Group members; use setGroup/getGroup.
+    group: [max_nexthop_group]NexthopGroupMember = @splat(.{}),
+    group_len: u8 = 0,
+    group_type: u16 = nl.NEXTHOP_GRP_TYPE_MPATH,
+    resilient: ?NexthopResilientGroup = null,
+
+    pub fn getGroup(self: *const Nexthop) []const NexthopGroupMember {
+        return self.group[0..self.group_len];
+    }
+
+    pub fn setGroup(self: *Nexthop, members: []const NexthopGroupMember) error{TooManyNexthops}!void {
+        if (members.len > max_nexthop_group) return error.TooManyNexthops;
+        @memcpy(self.group[0..members.len], members);
+        self.group_len = @intCast(members.len);
     }
 };
 
@@ -427,12 +632,12 @@ fn parseIPv4(s: []const u8) !nl.Address {
 }
 
 fn parseIPv6(s: []const u8) !nl.Address {
-    var result: [16]u8 = [_]u8{0} ** 16;
+    var result: [16]u8 = @splat(0);
 
     // simple IPv6 parser: handle "::" expansion
     if (s.len == 0) return error.InvalidIP;
 
-    var parts: [8]u16 = [_]u16{0} ** 8;
+    var parts: [8]u16 = @splat(0);
     var part_count: u8 = 0;
     var double_colon_pos: ?u8 = null;
     var current: u16 = 0;

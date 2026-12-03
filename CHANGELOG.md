@@ -5,6 +5,52 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-03
+
+### Added
+
+- `RTN_BLACKHOLE` and `RTN_PROHIBIT` route type constants
+- Nexthop objects: `nexthopAdd`, `nexthopReplace`, `nexthopDel`, `nexthopList`, including nexthop groups and resilient nexthop groups (upstream 6909cba)
+- Routes: `via` (`RTA_VIA`), `nh_id` (`RTA_NH_ID`) and multipath nexthops (`setMultipath` / `getMultipath`, `RTA_MULTIPATH`)
+- `Address.isV4Mapped`, `toV4Mapped` and `unmapV4`; a v4-mapped gateway is sent as a 16-byte nexthop on an IPv6 route (upstream 9537a5a)
+- GRE: local/remote, input/output keys and flags, bound device, TTL, TOS, PMTU discovery, encapsulation settings, flow-based mode, `gre_flowinfo` and `gre_tnl_flags`, all encoded and read back; IPv6 endpoints select `ip6gre` / `ip6gretap` (upstream cd8b65c, 681c8ce, c3c433e, 627b3bd, 2cd1a50)
+- netkit links with peer settings, including peer queue counts (upstream 1d39b13)
+- TUN/TAP creation through `/dev/net/tun` (`linkAddTuntap`, and `linkAdd` for `.tuntap`), and decoding of the kernel's `tun` link data
+- `LinkAttrs.setNameChecked`, which fails instead of truncating
+- `NetlinkSocket.fromFd` to adopt an existing netlink socket (upstream 574e8ae)
+- Policy routing rules: `ruleAdd`, `ruleDel`, `ruleList`, `ruleListFiltered`, with `Rule.eql` and zero-length-prefix filter matching (upstream 9a94425, af2a3ea)
+- Traffic control qdiscs and classes: `qdiscAdd/Replace/Change/Del/List`, `classAdd/Replace/Change/Del/List` for pfifo, bfifo, pfifo_fast, prio, tbf, htb, netem, ingress, clsact, fq, fq_codel, sfq, hfsc, including the netem attribute conversions (upstream 1d1c625)
+- Traffic control filters, actions and chains: u32, fw, matchall, flower, bpf; gact, mirred, bpf, police, skbedit, tunnel_key, connmark, csum, vlan, pedit, sample (includes upstream 3fdd742, d450941)
+- Conntrack over `NETLINK_NETFILTER`: list, list by zone, flush, create, update, delete, delete by filter; zones, status and labels (upstream 5a89637, f16f0db, ccaca5d, d99a981, c05a276)
+- ipset over `NETLINK_NETFILTER`: create, destroy, flush, swap, list, add, del, test, with named errors for the kernel's ipset error codes (includes upstream c822ed7, 1c4c566)
+- Generic netlink family resolution: `genlFamilyGet`, `genlFamilyList` (includes upstream 9c2aece)
+- ethtool: features, rings and RSS over netlink; RX flow steering rules for IPv4 and IPv6; `vethPeerIndex`, `ethtoolStats` (upstream dcee557, cf01b55, 82d416e, 5537980, 519e32c, ea02337, e536899, 4df3b8d)
+- XDP: `linkSetXdpFd`, `linkSetXdpFdWithFlags`, and the attached program in `LinkAttrs.xdp`
+- `test-vm.sh`: runs the whole suite as root inside a throwaway QEMU virtual machine
+- `NetlinkSocket.last_errno`: the errno of the last rejected request
+- Request builders and message parsers are public (`buildLinkAddRequest`, `parseLinkMsg`, `buildRouteRequest`, `parseRouteMsg`, ...)
+
+### Changed
+
+- Minimum Zig version: 0.17.0 (was 0.16.0)
+- Array multiplication (`**`) replaced with `@splat`; `@intFromEnum`/`@enumFromInt` replaced with `@backingInt`/`@fromBackingInt`
+- Examples print addresses with `{f}` instead of the removed `std.io.getStdErr()`
+- Route requests whose destination, source and gateway are not of one address family now fail with `FamilyMismatch` before reaching the kernel
+- GRE links always send flags, PMTU discovery, TTL, TOS and encapsulation attributes, as upstream does; `gre_pmtudisc` defaults to off
+- `LinkAddError` gained `InvalidArgument`, `NameTooLong`, `TunOpenFailed`, `TunIoctlFailed` and `LinkNotFound`; `LinkError` is now the same set
+- Routes in tables above 255 set the header table field to `RT_TABLE_UNSPEC` (the id still travels in `RTA_TABLE`), as upstream does
+- `nl.zeroTerminated` is removed; it returned its argument unchanged
+- The kernel kinds `tun`, `ip6gre` and `ip6gretap` decode as `.tuntap`, `.gretun` and `.gretap` instead of `.generic`
+
+### Fixed
+
+- Netlink message headers are copied out of the receive buffer instead of being read through an unaligned pointer, which panicked with "incorrect alignment" in safe builds
+- A response header with a length below the header size returns `InvalidMessage` instead of looping forever
+- `RTA_DST` is no longer sent for unreachable/blackhole/prohibit routes with a zero-length destination (upstream vishvananda/netlink d9154c8)
+- A request that outgrows the 4096-byte request buffer fails with `RequestTooLarge`; before, an oversized attribute was silently dropped and oversized raw data wrote out of bounds
+- `IPNet.contains` no longer indexes out of bounds for a prefix longer than the address
+- TUN/TAP names of 16 bytes or more are rejected with `NameTooLong` instead of being truncated (upstream bfaa90b)
+
 ## [0.2.0] - 2026-05-26
 
 ### Added
@@ -40,5 +86,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 97 test cases (unit and integration)
 - Test runner script (`test.sh`)
 
+[0.3.0]: https://github.com/zoptia/zoptia0netlink/releases/tag/v0.3.0
 [0.2.0]: https://github.com/zoptia/zoptia0netlink/releases/tag/v0.2.0
 [0.1.0]: https://github.com/zoptia/zoptia0netlink/releases/tag/v0.1.0

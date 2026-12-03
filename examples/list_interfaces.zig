@@ -33,7 +33,7 @@ pub fn main() !void {
     std.debug.print("{s:<6} {s:<16} {s:<8} {s:<20} {s:<12} {s:<10}\n", .{
         "Index", "Name", "MTU", "MAC Address", "State", "Type",
     });
-    std.debug.print("{s}\n", .{"-" ** 72});
+    std.debug.print("{s}\n", .{&@as([72]u8, @splat('-'))});
 
     for (links) |link| {
         const name = link.getName();

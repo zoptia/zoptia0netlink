@@ -1,5 +1,16 @@
 const std = @import("std");
 const testing = std.testing;
+
+// Tests of the modules that keep their own test file.
+test {
+    _ = @import("tests_rule.zig");
+    _ = @import("tests_ipset.zig");
+    _ = @import("tests_conntrack.zig");
+    _ = @import("tests_qdisc.zig");
+    _ = @import("tests_filter.zig");
+    _ = @import("tests_genl.zig");
+    _ = @import("tests_ethtool.zig");
+}
 const netlink = @import("netlink.zig");
 const nl = netlink.nl;
 const types = netlink.types;
@@ -42,7 +53,7 @@ test "parseIPv4 invalid - empty" {
 
 test "parseIPv6 loopback" {
     const ip = try types.parseIP("::1");
-    var expected: [16]u8 = [_]u8{0} ** 16;
+    var expected: [16]u8 = @splat(0);
     expected[15] = 1;
     try testing.expectEqual(nl.Address{ .v6 = expected }, ip);
 }
@@ -115,6 +126,12 @@ test "IPNet contains" {
 
     try testing.expect(net.contains(in_addr));
     try testing.expect(!net.contains(out_addr));
+}
+
+test "IPNet contains clamps a prefix longer than the address" {
+    const net = types.IPNet{ .ip = .{ .v4 = .{ 10, 0, 0, 1 } }, .prefix_len = 64 };
+    try testing.expect(net.contains(.{ .v4 = .{ 10, 0, 0, 1 } }));
+    try testing.expect(!net.contains(.{ .v4 = .{ 10, 0, 0, 2 } }));
 }
 
 test "IPNet contains /32" {
@@ -193,7 +210,7 @@ test "Address equality" {
 
 test "Address v4 v6 inequality" {
     const v4 = nl.Address{ .v4 = .{ 127, 0, 0, 1 } };
-    const v6 = nl.Address{ .v6 = [_]u8{0} ** 16 };
+    const v6 = nl.Address{ .v6 = @splat(0) };
     try testing.expect(!v4.eql(v6));
 }
 
@@ -209,9 +226,9 @@ test "Address fromSlice" {
     const addr = try nl.Address.fromSlice(&v4_bytes);
     try testing.expectEqual(nl.Address{ .v4 = .{ 10, 0, 0, 1 } }, addr);
 
-    const v6_bytes = [_]u8{0} ** 16;
+    const v6_bytes: [16]u8 = @splat(0);
     const addr6 = try nl.Address.fromSlice(&v6_bytes);
-    try testing.expectEqual(nl.Address{ .v6 = [_]u8{0} ** 16 }, addr6);
+    try testing.expectEqual(nl.Address{ .v6 = @splat(0) }, addr6);
 
     const bad_bytes = [_]u8{ 1, 2, 3 };
     try testing.expectError(error.InvalidAddressLength, nl.Address.fromSlice(&bad_bytes));
@@ -223,7 +240,7 @@ test "Address fromSlice" {
 
 test "getIPFamily" {
     const v4 = nl.Address{ .v4 = .{ 10, 0, 0, 1 } };
-    const v6 = nl.Address{ .v6 = [_]u8{0} ** 16 };
+    const v6 = nl.Address{ .v6 = @splat(0) };
 
     try testing.expectEqual(nl.FAMILY_V4, nl.getIPFamily(v4));
     try testing.expectEqual(nl.FAMILY_V6, nl.getIPFamily(v6));
@@ -246,7 +263,7 @@ test "Addr equality" {
 
 test "Addr family" {
     const v4_addr = types.Addr{ .ip = .{ .v4 = .{ 10, 0, 0, 1 } }, .prefix_len = 24 };
-    const v6_addr = types.Addr{ .ip = .{ .v6 = [_]u8{0} ** 16 }, .prefix_len = 64 };
+    const v6_addr = types.Addr{ .ip = .{ .v6 = @splat(0) }, .prefix_len = 64 };
 
     try testing.expectEqual(nl.FAMILY_V4, v4_addr.family());
     try testing.expectEqual(nl.FAMILY_V6, v6_addr.family());
@@ -424,7 +441,7 @@ test "RtAttr serialize simple" {
     try testing.expectEqual(@as(u32, 6), len);
 
     // check length field
-    const native_endian = @import("builtin").cpu.arch.endian();
+    const native_endian = @import("builtin").target.cpu.arch.endian();
     const stored_len = std.mem.readInt(u16, buf[0..2], native_endian);
     try testing.expectEqual(@as(u16, 6), stored_len);
 
@@ -475,7 +492,7 @@ test "uint16Attr/readUint16 roundtrip" {
 // =============================================================================
 
 test "parseAttrs basic" {
-    const native_endian = @import("builtin").cpu.arch.endian();
+    const native_endian = @import("builtin").target.cpu.arch.endian();
     // Build a simple attribute: len=8, type=5, data=0xDEADBEEF
     var buf: [8]u8 = undefined;
     std.mem.writeInt(u16, buf[0..2], 8, native_endian);
@@ -493,7 +510,7 @@ test "parseAttrs basic" {
 }
 
 test "parseAttrs multiple" {
-    const native_endian = @import("builtin").cpu.arch.endian();
+    const native_endian = @import("builtin").target.cpu.arch.endian();
     var buf: [16]u8 = undefined;
     // attr 1: len=6, type=1, data=0xAA, 0xBB (padded to 8)
     std.mem.writeInt(u16, buf[0..2], 6, native_endian);
@@ -546,7 +563,7 @@ test "NetlinkRequest serialize" {
     try testing.expectEqual(@as(u32, @sizeOf(nl.NlMsgHdr)), total);
 
     // verify the header len field
-    const hdr: *const nl.NlMsgHdr = @alignCast(@ptrCast(&buf));
+    const hdr: *const nl.NlMsgHdr = @ptrCast(@alignCast(&buf));
     try testing.expectEqual(total, hdr.len);
 }
 
@@ -642,7 +659,7 @@ test "Address format IPv4" {
 }
 
 test "Address format IPv6 loopback" {
-    var v6: [16]u8 = [_]u8{0} ** 16;
+    var v6: [16]u8 = @splat(0);
     v6[15] = 1;
     const address = nl.Address{ .v6 = v6 };
     var buf: [64]u8 = undefined;
@@ -1041,6 +1058,14 @@ test "addrAdd IPv6" {
         }
     }
     try testing.expect(found);
+}
+
+test "skipDstAttr only for zero-length dst on reject routes" {
+    try testing.expect(netlink.route.skipDstAttr(nl.RTN_UNREACHABLE, 0));
+    try testing.expect(netlink.route.skipDstAttr(nl.RTN_BLACKHOLE, 0));
+    try testing.expect(netlink.route.skipDstAttr(nl.RTN_PROHIBIT, 0));
+    try testing.expect(!netlink.route.skipDstAttr(nl.RTN_UNREACHABLE, 24));
+    try testing.expect(!netlink.route.skipDstAttr(nl.RTN_UNICAST, 0));
 }
 
 test "routeAdd and routeList" {
@@ -1448,4 +1473,1254 @@ test "multiple addresses on same link" {
     defer testing.allocator.free(addrs);
 
     try testing.expect(addrs.len >= 2);
+}
+
+// =============================================================================
+// Request encoding and message decoding (no kernel involved)
+// =============================================================================
+
+const link = netlink.link;
+const route = netlink.route;
+const nexthop = netlink.nexthop;
+
+// The payload of the first attribute of the given type, or null.
+fn findAttr(data: []const u8, attr_type: u16) ?[]const u8 {
+    var iter = nl.parseAttrs(data);
+    while (iter.next()) |attr| {
+        if (attr.type_ == attr_type) return attr.data;
+    }
+    return null;
+}
+
+// The attributes following the fixed header of a built request.
+fn requestAttrs(req: *const nl.NetlinkRequest, comptime Header: type) []const u8 {
+    return req.data_buf[@sizeOf(Header)..req.data_len];
+}
+
+// The IFLA_INFO_DATA payload of a built RTM_NEWLINK request.
+fn requestInfoData(req: *const nl.NetlinkRequest) ?[]const u8 {
+    const info = findAttr(requestAttrs(req, nl.IfInfoMsg), nl.IFLA_LINKINFO) orelse return null;
+    return findAttr(info, nl.IFLA_INFO_DATA);
+}
+
+fn requestKind(req: *const nl.NetlinkRequest) []const u8 {
+    const info = findAttr(requestAttrs(req, nl.IfInfoMsg), nl.IFLA_LINKINFO).?;
+    return findAttr(info, nl.IFLA_INFO_KIND).?;
+}
+
+fn buildLink(attrs: *const types.LinkAttrs) !nl.NetlinkRequest {
+    var req = nl.NetlinkRequest.init(nl.RTM_NEWLINK, nl.NLM_F_CREATE | nl.NLM_F_EXCL | nl.NLM_F_ACK);
+    try link.buildLinkAddRequest(&req, attrs);
+    return req;
+}
+
+fn buildRoute(r: *const types.Route) !nl.NetlinkRequest {
+    var req = nl.NetlinkRequest.init(nl.RTM_NEWROUTE, nl.NLM_F_CREATE | nl.NLM_F_ACK);
+    try route.buildRouteRequest(&req, r);
+    return req;
+}
+
+test "a request that outgrows its buffer is refused, not sent truncated" {
+    var req = nl.NetlinkRequest.init(nl.RTM_NEWLINK, nl.NLM_F_ACK);
+    const chunk: [1000]u8 = @splat(0xab);
+    var attr = nl.RtAttr.init(testing.allocator, nl.IFLA_IFALIAS, &chunk);
+    defer attr.deinit();
+
+    for (0..4) |_| req.addRtAttr(&attr);
+    try testing.expect(!req.overflowed);
+    const len_before = req.data_len;
+
+    // The fifth attribute does not fit: nothing is written and the request is marked.
+    req.addRtAttr(&attr);
+    try testing.expect(req.overflowed);
+    try testing.expectEqual(len_before, req.data_len);
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+    try testing.expectError(error.RequestTooLarge, req.executeAlloc(&sock, testing.allocator));
+
+    // Raw data is checked the same way.
+    var raw = nl.NetlinkRequest.init(nl.RTM_NEWLINK, nl.NLM_F_ACK);
+    const big: [4097]u8 = @splat(0);
+    raw.addData(&big);
+    try testing.expect(raw.overflowed);
+    try testing.expectEqual(@as(u32, 0), raw.data_len);
+    raw = nl.NetlinkRequest.init(nl.RTM_NEWLINK, nl.NLM_F_ACK);
+    raw.addData(big[0..4096]);
+    try testing.expect(!raw.overflowed);
+}
+
+test "kernel struct sizes for tc, netfilter and generic netlink headers" {
+    try testing.expectEqual(@as(usize, 20), @sizeOf(nl.TcMsg));
+    try testing.expectEqual(@as(usize, 4), @sizeOf(nl.NfGenMsg));
+    try testing.expectEqual(@as(usize, 4), @sizeOf(nl.GenlMsgHdr));
+}
+
+test "kernel struct sizes for nexthop and multipath" {
+    try testing.expectEqual(@as(usize, 8), @sizeOf(nl.NhMsg));
+    try testing.expectEqual(@as(usize, 8), @sizeOf(nl.RtNexthop));
+    try testing.expectEqual(@as(usize, 8), @sizeOf(nl.NexthopGrp));
+}
+
+test "Address v4-mapped helpers" {
+    const v4 = nl.Address{ .v4 = .{ 10, 0, 0, 1 } };
+    const mapped = v4.toV4Mapped();
+    try testing.expect(mapped == .v6);
+    try testing.expect(mapped.isV4Mapped());
+    try testing.expect(!v4.isV4Mapped());
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 1 }, mapped.toBytes());
+    try testing.expect(mapped.unmapV4().eql(v4));
+
+    const plain_v6 = try types.parseIP("2001:db8::1");
+    try testing.expect(!plain_v6.isV4Mapped());
+    try testing.expect(plain_v6.unmapV4().eql(plain_v6));
+    try testing.expect(plain_v6.toV4Mapped().eql(plain_v6));
+}
+
+test "gretap request keeps input and output keys apart" {
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_gretap0");
+    attrs.link_type = .gretap;
+    attrs.gre_local = .{ .v4 = .{ 127, 0, 0, 1 } };
+    attrs.gre_remote = .{ .v4 = .{ 127, 0, 0, 2 } };
+    attrs.gre_ikey = 0x101;
+    attrs.gre_okey = 0x202;
+    attrs.gre_link = 7;
+    attrs.gre_ttl = 64;
+    attrs.gre_encap_sport = 4000;
+    attrs.gre_encap_dport = 5000;
+
+    var req = try buildLink(&attrs);
+    try testing.expectEqualStrings("gretap", requestKind(&req));
+
+    const data = requestInfoData(&req).?;
+    // Keys, header flags and ports are big-endian on the wire.
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 1, 1 }, findAttr(data, nl.IFLA_GRE_IKEY).?);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 2, 2 }, findAttr(data, nl.IFLA_GRE_OKEY).?);
+    try testing.expectEqualSlices(u8, &.{ 0x20, 0x00 }, findAttr(data, nl.IFLA_GRE_IFLAGS).?);
+    try testing.expectEqualSlices(u8, &.{ 0x20, 0x00 }, findAttr(data, nl.IFLA_GRE_OFLAGS).?);
+    try testing.expectEqualSlices(u8, &.{ 0x0f, 0xa0 }, findAttr(data, nl.IFLA_GRE_ENCAP_SPORT).?);
+    try testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, findAttr(data, nl.IFLA_GRE_LOCAL).?);
+
+    // What was built decodes back to the same values, keys unswapped.
+    const parsed = link.parseLinkMsg(req.data_buf[0..req.data_len]);
+    try testing.expectEqual(types.LinkType.gretap, parsed.link_type);
+    try testing.expectEqual(@as(u32, 0x101), parsed.gre_ikey);
+    try testing.expectEqual(@as(u32, 0x202), parsed.gre_okey);
+    try testing.expectEqual(@as(u32, 7), parsed.gre_link);
+    try testing.expectEqual(@as(u8, 64), parsed.gre_ttl);
+    try testing.expectEqual(@as(u16, 4000), parsed.gre_encap_sport);
+    try testing.expectEqual(@as(u16, 5000), parsed.gre_encap_dport);
+    try testing.expectEqual(nl.GRE_KEY, parsed.gre_iflags);
+    try testing.expect(parsed.gre_local.?.eql(.{ .v4 = .{ 127, 0, 0, 1 } }));
+    try testing.expect(parsed.gre_remote.?.eql(.{ .v4 = .{ 127, 0, 0, 2 } }));
+}
+
+test "gre request without keys sends no key attributes or key flag" {
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_gre0");
+    attrs.link_type = .gretun;
+
+    var req = try buildLink(&attrs);
+    try testing.expectEqualStrings("gre", requestKind(&req));
+    const data = requestInfoData(&req).?;
+    try testing.expect(findAttr(data, nl.IFLA_GRE_IKEY) == null);
+    try testing.expect(findAttr(data, nl.IFLA_GRE_OKEY) == null);
+    try testing.expect(findAttr(data, nl.IFLA_GRE_LINK) == null);
+    try testing.expectEqualSlices(u8, &.{ 0, 0 }, findAttr(data, nl.IFLA_GRE_IFLAGS).?);
+}
+
+test "gre ignore_df is sent when set, including false, and omitted when null" {
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_gre1");
+    attrs.link_type = .gretun;
+
+    var req = try buildLink(&attrs);
+    try testing.expect(findAttr(requestInfoData(&req).?, nl.IFLA_GRE_IGNORE_DF) == null);
+
+    attrs.gre_ignore_df = false;
+    req = try buildLink(&attrs);
+    try testing.expectEqualSlices(u8, &.{0}, findAttr(requestInfoData(&req).?, nl.IFLA_GRE_IGNORE_DF).?);
+    try testing.expectEqual(@as(?bool, false), link.parseLinkMsg(req.data_buf[0..req.data_len]).gre_ignore_df);
+
+    attrs.gre_ignore_df = true;
+    req = try buildLink(&attrs);
+    try testing.expectEqualSlices(u8, &.{1}, findAttr(requestInfoData(&req).?, nl.IFLA_GRE_IGNORE_DF).?);
+    try testing.expectEqual(@as(?bool, true), link.parseLinkMsg(req.data_buf[0..req.data_len]).gre_ignore_df);
+}
+
+test "gre flow based mode sends only collect-metadata" {
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_gre2");
+    attrs.link_type = .gretap;
+    attrs.gre_flow_based = true;
+    attrs.gre_ikey = 5;
+
+    var req = try buildLink(&attrs);
+    const data = requestInfoData(&req).?;
+    try testing.expectEqual(@as(usize, 0), findAttr(data, nl.IFLA_GRE_COLLECT_METADATA).?.len);
+    try testing.expect(findAttr(data, nl.IFLA_GRE_IKEY) == null);
+    try testing.expect(findAttr(data, nl.IFLA_GRE_IFLAGS) == null);
+    try testing.expect(link.parseLinkMsg(req.data_buf[0..req.data_len]).gre_flow_based);
+}
+
+test "ip6gre kinds, flowinfo and tunnel flags" {
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_ip6gre0");
+    attrs.link_type = .gretun;
+    attrs.gre_local = try types.parseIP("2001:db8::1");
+    attrs.gre_remote = try types.parseIP("2001:db8::2");
+    attrs.gre_flowinfo = 0x0aa12345;
+    attrs.gre_tnl_flags = 0x2;
+
+    var req = try buildLink(&attrs);
+    try testing.expectEqualStrings("ip6gre", requestKind(&req));
+    const data = requestInfoData(&req).?;
+    // Flowinfo is big-endian on the wire, the tunnel flags are native.
+    try testing.expectEqualSlices(u8, &.{ 0x0a, 0xa1, 0x23, 0x45 }, findAttr(data, nl.IFLA_GRE_FLOWINFO).?);
+    try testing.expectEqualSlices(u8, &nl.uint32Attr(0x2), findAttr(data, nl.IFLA_GRE_FLAGS).?);
+    try testing.expectEqual(@as(usize, 16), findAttr(data, nl.IFLA_GRE_LOCAL).?.len);
+
+    // The ip6gre kind decodes as a GRE tunnel.
+    const parsed = link.parseLinkMsg(req.data_buf[0..req.data_len]);
+    try testing.expectEqual(types.LinkType.gretun, parsed.link_type);
+    try testing.expectEqual(@as(u32, 0x0aa12345), parsed.gre_flowinfo);
+    try testing.expectEqual(@as(u32, 0x2), parsed.gre_tnl_flags);
+
+    attrs.link_type = .gretap;
+    req = try buildLink(&attrs);
+    try testing.expectEqualStrings("ip6gretap", requestKind(&req));
+    try testing.expectEqual(types.LinkType.gretap, link.parseLinkMsg(req.data_buf[0..req.data_len]).link_type);
+}
+
+test "gre without flowinfo or tunnel flags omits both attributes" {
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_gre3");
+    attrs.link_type = .gretun;
+    var req = try buildLink(&attrs);
+    const data = requestInfoData(&req).?;
+    try testing.expect(findAttr(data, nl.IFLA_GRE_FLOWINFO) == null);
+    try testing.expect(findAttr(data, nl.IFLA_GRE_FLAGS) == null);
+}
+
+test "netkit request carries mode, policies and peer queues" {
+    var peer = types.PeerAttrs{};
+    peer.setName("zt_nk1");
+    peer.num_rx_queues = 4;
+    peer.num_tx_queues = 2;
+    peer.mtu = 1400;
+    peer.up = true;
+
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_nk0");
+    attrs.link_type = .netkit;
+    attrs.netkit_mode = .l3;
+    attrs.netkit_policy = .blackhole;
+    attrs.netkit_peer_scrub = .none;
+    attrs.netkit_headroom = 32;
+    attrs.peer = peer;
+
+    var req = try buildLink(&attrs);
+    try testing.expectEqualStrings("netkit", requestKind(&req));
+    const data = requestInfoData(&req).?;
+    try testing.expectEqual(@as(u32, 1), nl.readUint32(findAttr(data, nl.IFLA_NETKIT_MODE).?));
+    try testing.expectEqual(@as(u32, 2), nl.readUint32(findAttr(data, nl.IFLA_NETKIT_POLICY).?));
+    try testing.expectEqual(@as(u32, 0), nl.readUint32(findAttr(data, nl.IFLA_NETKIT_PEER_POLICY).?));
+    try testing.expectEqual(@as(u32, 1), nl.readUint32(findAttr(data, nl.IFLA_NETKIT_SCRUB).?));
+    try testing.expectEqual(@as(u32, 0), nl.readUint32(findAttr(data, nl.IFLA_NETKIT_PEER_SCRUB).?));
+    try testing.expectEqual(@as(u16, 32), nl.readUint16(findAttr(data, nl.IFLA_NETKIT_HEADROOM).?));
+    try testing.expect(findAttr(data, nl.IFLA_NETKIT_TAILROOM) == null);
+
+    // The peer is an ifinfomsg followed by its own attributes.
+    const peer_info = findAttr(data, nl.IFLA_NETKIT_PEER_INFO).?;
+    const peer_msg = nl.bytesAsValue(nl.IfInfoMsg, peer_info);
+    try testing.expectEqual(nl.IFF_UP, peer_msg.flags);
+    try testing.expectEqual(nl.IFF_UP, peer_msg.change);
+    const peer_attrs = peer_info[@sizeOf(nl.IfInfoMsg)..];
+    try testing.expectEqualSlices(u8, "zt_nk1\x00", findAttr(peer_attrs, nl.IFLA_IFNAME).?);
+    try testing.expectEqual(@as(u32, 4), nl.readUint32(findAttr(peer_attrs, nl.IFLA_NUM_RX_QUEUES).?));
+    try testing.expectEqual(@as(u32, 2), nl.readUint32(findAttr(peer_attrs, nl.IFLA_NUM_TX_QUEUES).?));
+    try testing.expectEqual(@as(u32, 1400), nl.readUint32(findAttr(peer_attrs, nl.IFLA_MTU).?));
+
+    const parsed = link.parseLinkMsg(req.data_buf[0..req.data_len]);
+    try testing.expectEqual(types.LinkType.netkit, parsed.link_type);
+    try testing.expectEqual(types.NetkitMode.l3, parsed.netkit_mode);
+    try testing.expectEqual(types.NetkitPolicy.blackhole, parsed.netkit_policy);
+    try testing.expectEqual(types.NetkitScrub.none, parsed.netkit_peer_scrub);
+    try testing.expectEqual(@as(u16, 32), parsed.netkit_headroom);
+}
+
+test "netkit without peer settings still sends an empty peer and no queue counts" {
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_nk2");
+    attrs.link_type = .netkit;
+
+    var req = try buildLink(&attrs);
+    const peer_info = findAttr(requestInfoData(&req).?, nl.IFLA_NETKIT_PEER_INFO).?;
+    try testing.expectEqual(@as(usize, @sizeOf(nl.IfInfoMsg)), peer_info.len);
+}
+
+test "netkit rejects a hardware address outside L2 mode" {
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_nk3");
+    attrs.link_type = .netkit;
+    attrs.netkit_mode = .l3;
+    attrs.hardware_addr = .{ 2, 0, 0, 0, 0, 1 };
+    try testing.expectError(error.InvalidArgument, buildLink(&attrs));
+
+    attrs.hardware_addr = null;
+    attrs.peer = .{ .hardware_addr = .{ 2, 0, 0, 0, 0, 2 } };
+    try testing.expectError(error.InvalidArgument, buildLink(&attrs));
+
+    attrs.netkit_mode = .l2;
+    var req = try buildLink(&attrs);
+    const peer_info = findAttr(requestInfoData(&req).?, nl.IFLA_NETKIT_PEER_INFO).?;
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 2 }, findAttr(peer_info[@sizeOf(nl.IfInfoMsg)..], nl.IFLA_ADDRESS).?);
+}
+
+test "setNameChecked rejects names the kernel cannot hold" {
+    var attrs = types.LinkAttrs{};
+    try attrs.setNameChecked("fifteen_bytes_x");
+    try testing.expectEqualStrings("fifteen_bytes_x", attrs.getName());
+    try testing.expectError(error.NameTooLong, attrs.setNameChecked("sixteen_bytes_xx"));
+    // A failed call leaves the previous name in place.
+    try testing.expectEqualStrings("fifteen_bytes_x", attrs.getName());
+}
+
+test "linkAddTuntap rejects an oversized name before touching the device" {
+    var attrs = types.LinkAttrs{};
+    attrs.link_type = .tuntap;
+    attrs.name = "sixteen_bytes_xx".*;
+    attrs.name_len = 16;
+    try testing.expectError(error.NameTooLong, link.linkAddTuntap(&attrs, null));
+}
+
+test "linkAddTuntap rejects arguments that cannot work" {
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_tap_bad");
+    attrs.link_type = .tuntap;
+
+    // A non-persistent device needs someone to hold its descriptors.
+    attrs.tuntap_non_persist = true;
+    try testing.expectError(error.InvalidArgument, link.linkAddTuntap(&attrs, null));
+
+    // The descriptor buffer must cover every queue.
+    attrs.tuntap_non_persist = false;
+    attrs.tuntap_queues = 4;
+    var fds: [2]std.posix.fd_t = undefined;
+    try testing.expectError(error.InvalidArgument, link.linkAddTuntap(&attrs, &fds));
+}
+
+test "tuntap TUNSETIFF flags" {
+    var attrs = types.LinkAttrs{};
+    attrs.tuntap_mode = .tap;
+    try testing.expectEqual(nl.IFF_TAP | nl.IFF_TUN_EXCL | nl.IFF_ONE_QUEUE, link.tuntapIfFlags(&attrs));
+
+    attrs.tuntap_queues = 2;
+    try testing.expectEqual(nl.IFF_TAP | nl.IFF_MULTI_QUEUE | nl.IFF_NO_PI, link.tuntapIfFlags(&attrs));
+
+    attrs.tuntap_mode = .tun;
+    attrs.tuntap_flags = nl.IFF_NO_PI;
+    try testing.expectEqual(nl.IFF_TUN | nl.IFF_NO_PI, link.tuntapIfFlags(&attrs));
+}
+
+test "tun kind decodes owner, mode and queue settings" {
+    var info_data: [128]u8 = undefined;
+    var off: u32 = 0;
+    const entries = [_]struct { u16, []const u8 }{
+        .{ nl.IFLA_TUN_OWNER, &nl.uint32Attr(1000) },
+        .{ nl.IFLA_TUN_GROUP, &nl.uint32Attr(100) },
+        .{ nl.IFLA_TUN_TYPE, &.{2} },
+        .{ nl.IFLA_TUN_PI, &.{0} },
+        .{ nl.IFLA_TUN_VNET_HDR, &.{1} },
+        .{ nl.IFLA_TUN_PERSIST, &.{1} },
+        .{ nl.IFLA_TUN_MULTI_QUEUE, &.{1} },
+        .{ nl.IFLA_TUN_NUM_QUEUES, &nl.uint32Attr(3) },
+    };
+    for (entries) |entry| {
+        var attr = nl.RtAttr.init(testing.allocator, entry[0], entry[1]);
+        defer attr.deinit();
+        off += nl.rtaAlign(attr.serialize(info_data[off..]));
+    }
+
+    var info = nl.RtAttr.init(testing.allocator, nl.IFLA_LINKINFO, null);
+    defer info.deinit();
+    _ = try info.addChild(nl.IFLA_INFO_KIND, "tun");
+    _ = try info.addChild(nl.IFLA_INFO_DATA, info_data[0..off]);
+
+    var msg: [256]u8 = undefined;
+    const hdr = nl.IfInfoMsg{ .family = nl.FAMILY_ALL, .index = 9 };
+    @memcpy(msg[0..@sizeOf(nl.IfInfoMsg)], std.mem.asBytes(&hdr));
+    const len = @sizeOf(nl.IfInfoMsg) + info.serialize(msg[@sizeOf(nl.IfInfoMsg)..]);
+
+    const parsed = link.parseLinkMsg(msg[0..len]);
+    try testing.expectEqual(types.LinkType.tuntap, parsed.link_type);
+    try testing.expectEqual(types.TuntapMode.tap, parsed.tuntap_mode);
+    try testing.expectEqual(@as(?u32, 1000), parsed.tuntap_owner);
+    try testing.expectEqual(@as(?u32, 100), parsed.tuntap_group);
+    try testing.expectEqual(@as(u16, 3), parsed.tuntap_queues);
+    try testing.expect(!parsed.tuntap_non_persist);
+    try testing.expectEqual(nl.IFF_NO_PI | nl.IFF_VNET_HDR | nl.IFF_MULTI_QUEUE, parsed.tuntap_flags);
+}
+
+test "XDP attach request nests the fd and only sends flags when set" {
+    var req = nl.NetlinkRequest.init(nl.RTM_SETLINK, nl.NLM_F_ACK);
+    link.buildSetXdpRequest(&req, 7, 5, 0);
+    try testing.expectEqual(@as(i32, 7), nl.bytesAsValue(nl.IfInfoMsg, &req.data_buf).index);
+    var xdp = findAttr(requestAttrs(&req, nl.IfInfoMsg), nl.IFLA_XDP).?;
+    try testing.expectEqual(@as(i32, 5), nl.readInt32(findAttr(xdp, nl.IFLA_XDP_FD).?));
+    try testing.expect(findAttr(xdp, nl.IFLA_XDP_FLAGS) == null);
+    // The raw attribute type carries the nested flag.
+    const raw_type = nl.readUint16(requestAttrs(&req, nl.IfInfoMsg)[2..]);
+    try testing.expectEqual(nl.IFLA_XDP | nl.NLA_F_NESTED, raw_type);
+
+    // Detaching sends fd -1; flags travel alongside.
+    req = nl.NetlinkRequest.init(nl.RTM_SETLINK, nl.NLM_F_ACK);
+    link.buildSetXdpRequest(&req, 7, -1, nl.XDP_FLAGS_SKB_MODE);
+    xdp = findAttr(requestAttrs(&req, nl.IfInfoMsg), nl.IFLA_XDP).?;
+    try testing.expectEqual(@as(i32, -1), nl.readInt32(findAttr(xdp, nl.IFLA_XDP_FD).?));
+    try testing.expectEqual(nl.XDP_FLAGS_SKB_MODE, nl.readUint32(findAttr(xdp, nl.IFLA_XDP_FLAGS).?));
+}
+
+test "parseLinkMsg decodes the attached XDP program" {
+    var xdp = nl.RtAttr.init(testing.allocator, nl.IFLA_XDP | nl.NLA_F_NESTED, null);
+    defer xdp.deinit();
+    _ = try xdp.addChild(nl.IFLA_XDP_ATTACHED, &.{2});
+    _ = try xdp.addChild(nl.IFLA_XDP_PROG_ID, &nl.uint32Attr(91));
+    _ = try xdp.addChild(nl.IFLA_XDP_FLAGS, &nl.uint32Attr(nl.XDP_FLAGS_SKB_MODE));
+
+    var msg: [64]u8 = undefined;
+    @memcpy(msg[0..@sizeOf(nl.IfInfoMsg)], std.mem.asBytes(&nl.IfInfoMsg{ .family = nl.FAMILY_ALL, .index = 3 }));
+    const len = @sizeOf(nl.IfInfoMsg) + xdp.serialize(msg[@sizeOf(nl.IfInfoMsg)..]);
+
+    const parsed = link.parseLinkMsg(msg[0..len]);
+    try testing.expect(parsed.xdp.?.attached);
+    try testing.expectEqual(@as(u8, 2), parsed.xdp.?.attach_mode);
+    try testing.expectEqual(@as(u32, 91), parsed.xdp.?.prog_id);
+    try testing.expectEqual(nl.XDP_FLAGS_SKB_MODE, parsed.xdp.?.flags);
+
+    // A link without the attribute reports no XDP state.
+    try testing.expect(link.parseLinkMsg(msg[0..@sizeOf(nl.IfInfoMsg)]).xdp == null);
+}
+
+test "Via encodes the family and exactly the address bytes" {
+    var buf: [18]u8 = undefined;
+
+    const v4 = route.encodeVia(&buf, .{ .v4 = .{ 1, 1, 1, 1 } });
+    try testing.expectEqual(@as(usize, 6), v4.len);
+    try testing.expectEqual(@as(u16, nl.FAMILY_V4), nl.readUint16(v4));
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1 }, v4[2..]);
+
+    const v6_addr = try types.parseIP("2001:db8::1");
+    const v6 = route.encodeVia(&buf, v6_addr);
+    try testing.expectEqual(@as(usize, 18), v6.len);
+    try testing.expectEqual(@as(u16, nl.FAMILY_V6), nl.readUint16(v6));
+    try testing.expect((try route.decodeVia(v6)).eql(v6_addr));
+}
+
+test "Via decode tolerates padding and rejects malformed payloads" {
+    // An IPv4 via padded to a 4-byte boundary by the kernel.
+    var padded = [_]u8{ 0, 0, 10, 0, 0, 1, 0xaa, 0xbb };
+    std.mem.writeInt(u16, padded[0..2], nl.FAMILY_V4, @import("builtin").target.cpu.arch.endian());
+    try testing.expect((try route.decodeVia(&padded)).eql(.{ .v4 = .{ 10, 0, 0, 1 } }));
+
+    try testing.expectError(error.InvalidVia, route.decodeVia(padded[0..5]));
+
+    // An IPv6 family with only IPv4-sized data.
+    var short_v6 = padded;
+    std.mem.writeInt(u16, short_v6[0..2], nl.FAMILY_V6, @import("builtin").target.cpu.arch.endian());
+    try testing.expectError(error.InvalidVia, route.decodeVia(&short_v6));
+
+    var unknown = padded;
+    std.mem.writeInt(u16, unknown[0..2], 99, @import("builtin").target.cpu.arch.endian());
+    try testing.expectError(error.InvalidVia, route.decodeVia(&unknown));
+}
+
+test "route request with via and nexthop id round-trips" {
+    const r = types.Route{
+        .dst = .{ .ip = .{ .v4 = .{ 192, 168, 99, 0 } }, .prefix_len = 24 },
+        .via = try types.parseIP("fe80::1"),
+        .nh_id = 42,
+        .link_index = 3,
+    };
+    var req = try buildRoute(&r);
+    const attrs = requestAttrs(&req, nl.RtMsg);
+    try testing.expectEqual(@as(usize, 18), findAttr(attrs, nl.RTA_VIA).?.len);
+    try testing.expectEqual(@as(u32, 42), nl.readUint32(findAttr(attrs, nl.RTA_NH_ID).?));
+
+    const parsed = route.parseRouteMsg(req.data_buf[0..req.data_len]);
+    try testing.expectEqual(nl.FAMILY_V4, parsed.family);
+    try testing.expect(parsed.via.?.eql(try types.parseIP("fe80::1")));
+    try testing.expectEqual(@as(u32, 42), parsed.nh_id);
+    try testing.expectEqual(@as(i32, 3), parsed.link_index);
+}
+
+test "route request without via or nexthop id omits both" {
+    const r = types.Route{ .dst = .{ .ip = .{ .v4 = .{ 10, 0, 0, 0 } }, .prefix_len = 8 } };
+    var req = try buildRoute(&r);
+    const attrs = requestAttrs(&req, nl.RtMsg);
+    try testing.expect(findAttr(attrs, nl.RTA_VIA) == null);
+    try testing.expect(findAttr(attrs, nl.RTA_NH_ID) == null);
+    try testing.expect(findAttr(attrs, nl.RTA_MULTIPATH) == null);
+}
+
+test "multipath route round-trips nexthops with gateway and via" {
+    var r = types.Route{ .dst = .{ .ip = .{ .v4 = .{ 192, 168, 99, 0 } }, .prefix_len = 24 } };
+    try r.setMultipath(&.{
+        .{ .link_index = 2, .hops = 0, .gw = .{ .v4 = .{ 10, 0, 0, 1 } } },
+        .{ .link_index = 3, .hops = 4, .flags = nl.RTNH_F_ONLINK, .via = .{ .v4 = .{ 1, 1, 1, 1 } } },
+        .{ .link_index = 4, .via = try types.parseIP("fe80::2") },
+    });
+
+    var req = try buildRoute(&r);
+    const mp = findAttr(requestAttrs(&req, nl.RtMsg), nl.RTA_MULTIPATH).?;
+    // The first nexthop: an 8-byte header plus an 8-byte gateway attribute.
+    try testing.expectEqual(@as(u16, 16), nl.bytesAsValue(nl.RtNexthop, mp).len);
+    // The IPv4 via of the second nexthop is 6 bytes, not a 16-byte address.
+    const second = mp[16..];
+    try testing.expectEqual(@as(usize, 6), findAttr(second[@sizeOf(nl.RtNexthop)..], nl.RTA_VIA).?.len);
+
+    const parsed = route.parseRouteMsg(req.data_buf[0..req.data_len]);
+    const nexthops = parsed.getMultipath();
+    try testing.expectEqual(@as(usize, 3), nexthops.len);
+    try testing.expectEqual(@as(i32, 2), nexthops[0].link_index);
+    try testing.expect(nexthops[0].gw.?.eql(.{ .v4 = .{ 10, 0, 0, 1 } }));
+    try testing.expect(nexthops[0].via == null);
+    try testing.expectEqual(@as(u8, 4), nexthops[1].hops);
+    try testing.expectEqual(nl.RTNH_F_ONLINK, nexthops[1].flags);
+    try testing.expect(nexthops[1].via.?.eql(.{ .v4 = .{ 1, 1, 1, 1 } }));
+    try testing.expect(nexthops[1].gw == null);
+    try testing.expect(nexthops[2].via.?.eql(try types.parseIP("fe80::2")));
+}
+
+test "setMultipath rejects more nexthops than a route can hold" {
+    var r = types.Route{};
+    const too_many: [types.max_multipath + 1]types.NexthopInfo = @splat(.{});
+    try testing.expectError(error.TooManyNexthops, r.setMultipath(&too_many));
+    try r.setMultipath(too_many[0..types.max_multipath]);
+    try testing.expectEqual(@as(usize, types.max_multipath), r.getMultipath().len);
+}
+
+test "v4-mapped gateway on an IPv6 route is sent as a 16-byte nexthop" {
+    const gw = (nl.Address{ .v4 = .{ 10, 0, 0, 1 } }).toV4Mapped();
+
+    // With a V6 destination.
+    var r = types.Route{
+        .dst = .{ .ip = try types.parseIP("2001:db8::"), .prefix_len = 64 },
+        .gw = gw,
+    };
+    var req = try buildRoute(&r);
+    try testing.expectEqual(nl.FAMILY_V6, nl.bytesAsValue(nl.RtMsg, &req.data_buf).family);
+    try testing.expectEqual(@as(usize, 16), findAttr(requestAttrs(&req, nl.RtMsg), nl.RTA_GATEWAY).?.len);
+
+    // Gateway-only, with the family requested explicitly.
+    r = .{ .family = nl.FAMILY_V6, .gw = gw };
+    req = try buildRoute(&r);
+    try testing.expectEqual(nl.FAMILY_V6, nl.bytesAsValue(nl.RtMsg, &req.data_buf).family);
+    try testing.expectEqual(@as(usize, 16), findAttr(requestAttrs(&req, nl.RtMsg), nl.RTA_GATEWAY).?.len);
+
+    // In a multipath nexthop.
+    r = .{ .dst = .{ .ip = try types.parseIP("2001:db8::"), .prefix_len = 64 } };
+    try r.setMultipath(&.{.{ .link_index = 1, .gw = gw }});
+    req = try buildRoute(&r);
+    const mp = findAttr(requestAttrs(&req, nl.RtMsg), nl.RTA_MULTIPATH).?;
+    try testing.expectEqual(@as(usize, 16), findAttr(mp[@sizeOf(nl.RtNexthop)..], nl.RTA_GATEWAY).?.len);
+}
+
+test "a 4-byte IPv4 gateway on an IPv6 route is a family mismatch" {
+    const v4_gw = nl.Address{ .v4 = .{ 10, 0, 0, 1 } };
+
+    var r = types.Route{
+        .dst = .{ .ip = try types.parseIP("2001:db8::"), .prefix_len = 64 },
+        .gw = v4_gw,
+    };
+    try testing.expectError(error.FamilyMismatch, buildRoute(&r));
+
+    r = .{ .family = nl.FAMILY_V6, .gw = v4_gw };
+    try testing.expectError(error.FamilyMismatch, buildRoute(&r));
+
+    r = .{ .dst = .{ .ip = try types.parseIP("2001:db8::"), .prefix_len = 64 } };
+    try r.setMultipath(&.{.{ .link_index = 1, .gw = v4_gw }});
+    try testing.expectError(error.FamilyMismatch, buildRoute(&r));
+
+    // A source address of the other family is rejected the same way.
+    r = .{ .dst = .{ .ip = .{ .v4 = .{ 10, 0, 0, 0 } }, .prefix_len = 8 }, .src = try types.parseIP("2001:db8::1") };
+    try testing.expectError(error.FamilyMismatch, buildRoute(&r));
+}
+
+test "a gateway-only route takes the gateway's family when none is requested" {
+    const r = types.Route{ .gw = .{ .v4 = .{ 10, 0, 0, 1 } } };
+    var req = try buildRoute(&r);
+    try testing.expectEqual(nl.FAMILY_V4, nl.bytesAsValue(nl.RtMsg, &req.data_buf).family);
+    try testing.expectEqual(@as(usize, 4), findAttr(requestAttrs(&req, nl.RtMsg), nl.RTA_GATEWAY).?.len);
+}
+
+test "reject route with zero-length destination sends no RTA_DST" {
+    var r = types.Route{
+        .dst = .{ .ip = .{ .v4 = .{ 0, 0, 0, 0 } }, .prefix_len = 0 },
+        .type_ = nl.RTN_BLACKHOLE,
+    };
+    var req = try buildRoute(&r);
+    try testing.expect(findAttr(requestAttrs(&req, nl.RtMsg), nl.RTA_DST) == null);
+
+    r.type_ = nl.RTN_UNICAST;
+    req = try buildRoute(&r);
+    try testing.expect(findAttr(requestAttrs(&req, nl.RtMsg), nl.RTA_DST) != null);
+}
+
+test "route table above 255 moves from the header into RTA_TABLE" {
+    var r = types.Route{
+        .dst = .{ .ip = .{ .v4 = .{ 10, 0, 0, 0 } }, .prefix_len = 8 },
+        .table = 1000,
+    };
+    var req = try buildRoute(&r);
+    try testing.expectEqual(nl.RT_TABLE_UNSPEC, nl.bytesAsValue(nl.RtMsg, &req.data_buf).table);
+    try testing.expectEqual(@as(u32, 1000), nl.readUint32(findAttr(requestAttrs(&req, nl.RtMsg), nl.RTA_TABLE).?));
+    try testing.expectEqual(@as(u32, 1000), route.parseRouteMsg(req.data_buf[0..req.data_len]).table);
+
+    r.table = 100;
+    req = try buildRoute(&r);
+    try testing.expectEqual(@as(u8, 100), nl.bytesAsValue(nl.RtMsg, &req.data_buf).table);
+    try testing.expect(findAttr(requestAttrs(&req, nl.RtMsg), nl.RTA_TABLE) == null);
+}
+
+fn buildNexthop(nh: *const types.Nexthop) !nl.NetlinkRequest {
+    var req = nl.NetlinkRequest.init(nl.RTM_NEWNEXTHOP, nl.NLM_F_CREATE | nl.NLM_F_ACK);
+    try nexthop.buildNewNexthopRequest(&req, nh);
+    return req;
+}
+
+test "nexthop request round-trips gateway, device and protocol" {
+    const nh = types.Nexthop{
+        .id = 100,
+        .oif = 5,
+        .gateway = .{ .v4 = .{ 10, 0, 0, 1 } },
+        .protocol = .static_,
+    };
+    var req = try buildNexthop(&nh);
+    try testing.expectEqual(nl.FAMILY_V4, nl.bytesAsValue(nl.NhMsg, &req.data_buf).family);
+
+    const parsed = nexthop.parseNexthopMsg(req.data_buf[0..req.data_len]).?;
+    try testing.expectEqual(@as(u32, 100), parsed.id);
+    try testing.expectEqual(@as(u32, 5), parsed.oif);
+    try testing.expect(parsed.gateway.?.eql(.{ .v4 = .{ 10, 0, 0, 1 } }));
+    try testing.expectEqual(types.RouteProtocol.static_, parsed.protocol);
+    try testing.expect(!parsed.blackhole);
+    try testing.expectEqual(@as(usize, 0), parsed.getGroup().len);
+    try testing.expect(parsed.resilient == null);
+}
+
+test "nexthop family follows an IPv6 gateway" {
+    const nh = types.Nexthop{ .id = 1, .oif = 2, .gateway = try types.parseIP("2001:db8::1") };
+    var req = try buildNexthop(&nh);
+    try testing.expectEqual(nl.FAMILY_V6, nl.bytesAsValue(nl.NhMsg, &req.data_buf).family);
+    try testing.expectEqual(@as(usize, 16), findAttr(requestAttrs(&req, nl.NhMsg), nl.NHA_GATEWAY).?.len);
+}
+
+test "nexthop id zero is still sent so the kernel allocates one" {
+    const nh = types.Nexthop{ .blackhole = true };
+    var req = try buildNexthop(&nh);
+    const attrs = requestAttrs(&req, nl.NhMsg);
+    try testing.expectEqual(@as(u32, 0), nl.readUint32(findAttr(attrs, nl.NHA_ID).?));
+    try testing.expectEqual(@as(usize, 0), findAttr(attrs, nl.NHA_BLACKHOLE).?.len);
+    try testing.expect(findAttr(attrs, nl.NHA_OIF) == null);
+    try testing.expect(findAttr(attrs, nl.NHA_GATEWAY) == null);
+    try testing.expect(nexthop.parseNexthopMsg(req.data_buf[0..req.data_len]).?.blackhole);
+}
+
+test "nexthop group weights are stored minus one and clamped" {
+    var nh = types.Nexthop{ .id = 10 };
+    try nh.setGroup(&.{
+        .{ .id = 1, .weight = 0 },
+        .{ .id = 2, .weight = 1 },
+        .{ .id = 3, .weight = 20 },
+        .{ .id = 4, .weight = 256 },
+        .{ .id = 5, .weight = 1000 },
+    });
+
+    var req = try buildNexthop(&nh);
+    try testing.expectEqual(nl.FAMILY_ALL, nl.bytesAsValue(nl.NhMsg, &req.data_buf).family);
+    const attrs = requestAttrs(&req, nl.NhMsg);
+    const group = findAttr(attrs, nl.NHA_GROUP).?;
+    try testing.expectEqual(@as(usize, 5 * 8), group.len);
+    const wire_weights = [_]u8{ 0, 0, 19, 255, 255 };
+    for (wire_weights, 0..) |w, i| {
+        const entry = nl.bytesAsValue(nl.NexthopGrp, group[i * 8 ..]);
+        try testing.expectEqual(@as(u32, @intCast(i + 1)), entry.id);
+        try testing.expectEqual(w, entry.weight);
+    }
+    // A plain multipath group does not name its type.
+    try testing.expect(findAttr(attrs, nl.NHA_GROUP_TYPE) == null);
+
+    const parsed = nexthop.parseNexthopMsg(req.data_buf[0..req.data_len]).?;
+    const weights = [_]u16{ 1, 1, 20, 256, 256 };
+    try testing.expectEqual(weights.len, parsed.getGroup().len);
+    for (weights, parsed.getGroup(), 0..) |w, member, i| {
+        try testing.expectEqual(@as(u32, @intCast(i + 1)), member.id);
+        try testing.expectEqual(w, member.weight);
+    }
+}
+
+test "resilient nexthop group encodes nested settings in clock ticks" {
+    var nh = types.Nexthop{
+        .id = 20,
+        .group_type = nl.NEXTHOP_GRP_TYPE_RES,
+        .resilient = .{ .buckets = 32, .idle_timer = 60, .unbalanced_timer = 300 },
+    };
+    try nh.setGroup(&.{ .{ .id = 1, .weight = 1 }, .{ .id = 2, .weight = 1 } });
+
+    var req = try buildNexthop(&nh);
+    const attrs = requestAttrs(&req, nl.NhMsg);
+    try testing.expectEqual(nl.NEXTHOP_GRP_TYPE_RES, nl.readUint16(findAttr(attrs, nl.NHA_GROUP_TYPE).?));
+
+    // Strict validation requires the nested flag on the raw attribute type.
+    var raw_type: ?u16 = null;
+    var off: usize = 0;
+    while (off + 4 <= attrs.len) {
+        const len = nl.readUint16(attrs[off..]);
+        const t = nl.readUint16(attrs[off + 2 ..]);
+        if (t & ~nl.NLA_F_NESTED == nl.NHA_RES_GROUP) raw_type = t;
+        off += nl.rtaAlign(len);
+    }
+    try testing.expectEqual(@as(?u16, nl.NHA_RES_GROUP | nl.NLA_F_NESTED), raw_type);
+
+    const res = findAttr(attrs, nl.NHA_RES_GROUP).?;
+    try testing.expectEqual(@as(u16, 32), nl.readUint16(findAttr(res, nl.NHA_RES_GROUP_BUCKETS).?));
+    try testing.expectEqual(@as(u32, 6000), nl.readUint32(findAttr(res, nl.NHA_RES_GROUP_IDLE_TIMER).?));
+    try testing.expectEqual(@as(u32, 30000), nl.readUint32(findAttr(res, nl.NHA_RES_GROUP_UNBALANCED_TIMER).?));
+
+    const parsed = nexthop.parseNexthopMsg(req.data_buf[0..req.data_len]).?;
+    try testing.expectEqual(nl.NEXTHOP_GRP_TYPE_RES, parsed.group_type);
+    try testing.expectEqual(@as(u16, 32), parsed.resilient.?.buckets);
+    try testing.expectEqual(@as(u32, 60), parsed.resilient.?.idle_timer);
+    try testing.expectEqual(@as(u32, 300), parsed.resilient.?.unbalanced_timer);
+}
+
+test "resilient group with unset settings sends an empty nested attribute" {
+    var nh = types.Nexthop{ .id = 21, .group_type = nl.NEXTHOP_GRP_TYPE_RES, .resilient = .{} };
+    try nh.setGroup(&.{.{ .id = 1 }});
+    var req = try buildNexthop(&nh);
+    try testing.expectEqual(@as(usize, 0), findAttr(requestAttrs(&req, nl.NhMsg), nl.NHA_RES_GROUP).?.len);
+}
+
+test "resilient group decodes the kernel-reported unbalanced time" {
+    var nested: [16]u8 = undefined;
+    var time_attr = nl.RtAttr.init(testing.allocator, nl.NHA_RES_GROUP_UNBALANCED_TIME, &std.mem.toBytes(@as(u64, 1500)));
+    defer time_attr.deinit();
+    const nested_len = time_attr.serialize(&nested);
+
+    var msg: [64]u8 = undefined;
+    @memcpy(msg[0..@sizeOf(nl.NhMsg)], std.mem.asBytes(&nl.NhMsg{}));
+    var res_attr = nl.RtAttr.init(testing.allocator, nl.NHA_RES_GROUP | nl.NLA_F_NESTED, nested[0..nested_len]);
+    defer res_attr.deinit();
+    const len = @sizeOf(nl.NhMsg) + res_attr.serialize(msg[@sizeOf(nl.NhMsg)..]);
+
+    const parsed = nexthop.parseNexthopMsg(msg[0..len]).?;
+    try testing.expectEqual(@as(u64, 15), parsed.resilient.?.unbalanced_time);
+}
+
+test "nexthop request validation" {
+    // Resilient settings need the resilient group type.
+    var nh = types.Nexthop{ .id = 1, .resilient = .{ .buckets = 8 } };
+    try nh.setGroup(&.{.{ .id = 2 }});
+    try testing.expectError(error.InvalidNexthop, buildNexthop(&nh));
+
+    // A group type needs members.
+    nh = .{ .id = 1, .group_type = nl.NEXTHOP_GRP_TYPE_RES };
+    try testing.expectError(error.InvalidNexthop, buildNexthop(&nh));
+}
+
+test "setGroup rejects more members than a nexthop can hold" {
+    var nh = types.Nexthop{};
+    const too_many: [types.max_nexthop_group + 1]types.NexthopGroupMember = @splat(.{});
+    try testing.expectError(error.TooManyNexthops, nh.setGroup(&too_many));
+}
+
+test "nexthop delete request carries only the id" {
+    const nh = types.Nexthop{ .id = 77, .oif = 3, .gateway = .{ .v4 = .{ 10, 0, 0, 1 } } };
+    var req = nl.NetlinkRequest.init(nl.RTM_DELNEXTHOP, nl.NLM_F_ACK);
+    nexthop.buildDelNexthopRequest(&req, &nh);
+    const attrs = requestAttrs(&req, nl.NhMsg);
+    try testing.expectEqual(@as(u32, 77), nl.readUint32(findAttr(attrs, nl.NHA_ID).?));
+    // An NHA_ID attribute is the whole payload: 4-byte header plus the id.
+    try testing.expectEqual(@as(usize, 8), attrs.len);
+}
+
+test "parseNexthopMsg rejects a message shorter than its header" {
+    try testing.expect(nexthop.parseNexthopMsg(&.{ 0, 0, 0, 0 }) == null);
+}
+
+test "parseLinkMsg ignores a truncated ifinfomsg" {
+    const parsed = link.parseLinkMsg(&.{ 0, 0, 0, 0 });
+    try testing.expectEqual(@as(i32, 0), parsed.index);
+    try testing.expectEqual(@as(u8, 0), parsed.name_len);
+}
+
+test "NetlinkSocket.fromFd adopts a bound netlink socket" {
+    const linux = std.os.linux;
+    var original = try openNetlinkRoute();
+    const dup_rc = linux.dup(original.fd);
+    try testing.expect(linux.errno(dup_rc) == .SUCCESS);
+    defer original.close();
+
+    var adopted = try nl.NetlinkSocket.fromFd(@intCast(dup_rc));
+    defer adopted.close();
+    try testing.expectEqual(original.sa.pid, adopted.sa.pid);
+    try testing.expect(adopted.sa.pid != 0);
+
+    // The adopted socket talks to the kernel like one opened here.
+    const links = try netlink.linkList(&adopted, testing.allocator);
+    defer testing.allocator.free(links);
+    try testing.expect(links.len > 0);
+}
+
+test "NetlinkSocket.fromFd rejects a socket of another family" {
+    const linux = std.os.linux;
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    try testing.expect(linux.errno(rc) == .SUCCESS);
+    const fd: std.posix.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+    try testing.expectError(error.NotNetlinkSocket, nl.NetlinkSocket.fromFd(fd));
+}
+
+test "NetlinkSocket.fromFd rejects a descriptor that is not a socket" {
+    try testing.expectError(error.GetSockNameFailed, nl.NetlinkSocket.fromFd(-1));
+}
+
+// =============================================================================
+// Integration tests for GRE, netkit, TUN/TAP, nexthops and extended routes
+// (require root; link kinds the running kernel lacks are skipped)
+// =============================================================================
+
+// Create a dummy link, bring it up and give it an address. Returns its index.
+fn addDummyWithAddr(sock: *nl.NetlinkSocket, name: []const u8, ip: [4]u8) !i32 {
+    var attrs = types.LinkAttrs{};
+    attrs.setName(name);
+    attrs.link_type = .dummy;
+    try netlink.linkAdd(sock, &attrs);
+    const created = try netlink.linkByName(sock, name);
+    errdefer netlink.linkDel(sock, created.index) catch {};
+    try netlink.linkSetUp(sock, created.index);
+    var addr_val = types.Addr{ .ip = .{ .v4 = ip }, .prefix_len = 24 };
+    try netlink.addrAdd(sock, created.index, &addr_val);
+    return created.index;
+}
+
+test "linkAdd gretap reads back distinct input and output keys" {
+    if (skipUnlessRoot()) return error.SkipZigTest;
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_gretap0");
+    attrs.link_type = .gretap;
+    attrs.gre_local = .{ .v4 = .{ 127, 0, 0, 1 } };
+    attrs.gre_remote = .{ .v4 = .{ 127, 0, 0, 2 } };
+    attrs.gre_ikey = 0x101;
+    attrs.gre_okey = 0x202;
+    attrs.gre_pmtudisc = 1;
+    attrs.gre_ttl = 64;
+    netlink.linkAdd(&sock, &attrs) catch return error.SkipZigTest;
+
+    const created = try netlink.linkByName(&sock, "zt_gretap0");
+    defer netlink.linkDel(&sock, created.index) catch {};
+
+    try testing.expectEqual(types.LinkType.gretap, created.link_type);
+    try testing.expectEqual(@as(u32, 0x101), created.gre_ikey);
+    try testing.expectEqual(@as(u32, 0x202), created.gre_okey);
+    try testing.expectEqual(@as(u8, 64), created.gre_ttl);
+    try testing.expectEqual(@as(u8, 1), created.gre_pmtudisc);
+    try testing.expect(created.gre_local.?.eql(.{ .v4 = .{ 127, 0, 0, 1 } }));
+    try testing.expect(created.gre_remote.?.eql(.{ .v4 = .{ 127, 0, 0, 2 } }));
+}
+
+test "linkAdd gre reads back the bound device and ignore-df" {
+    if (skipUnlessRoot()) return error.SkipZigTest;
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+
+    const lower = try addDummyWithAddr(&sock, "zt_grelow0", .{ 10, 210, 0, 1 });
+    defer netlink.linkDel(&sock, lower) catch {};
+
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_gre0");
+    attrs.link_type = .gretun;
+    attrs.gre_local = .{ .v4 = .{ 10, 210, 0, 1 } };
+    attrs.gre_remote = .{ .v4 = .{ 10, 210, 0, 2 } };
+    attrs.gre_link = @intCast(lower);
+    // The kernel only accepts ignore-df with path MTU discovery disabled.
+    attrs.gre_pmtudisc = 0;
+    attrs.gre_ignore_df = true;
+    netlink.linkAdd(&sock, &attrs) catch return error.SkipZigTest;
+
+    const created = try netlink.linkByName(&sock, "zt_gre0");
+    defer netlink.linkDel(&sock, created.index) catch {};
+
+    try testing.expectEqual(types.LinkType.gretun, created.link_type);
+    try testing.expectEqual(@as(u32, @intCast(lower)), created.gre_link);
+    try testing.expectEqual(@as(?bool, true), created.gre_ignore_df);
+}
+
+test "linkAdd ip6gre reads back flowinfo" {
+    if (skipUnlessRoot()) return error.SkipZigTest;
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_ip6gre0");
+    attrs.link_type = .gretun;
+    attrs.gre_local = try types.parseIP("2001:db8::1");
+    attrs.gre_remote = try types.parseIP("2001:db8::2");
+    attrs.gre_flowinfo = 0x0aa12345;
+    netlink.linkAdd(&sock, &attrs) catch return error.SkipZigTest;
+
+    const created = try netlink.linkByName(&sock, "zt_ip6gre0");
+    defer netlink.linkDel(&sock, created.index) catch {};
+
+    try testing.expectEqual(types.LinkType.gretun, created.link_type);
+    try testing.expectEqual(@as(u32, 0x0aa12345), created.gre_flowinfo);
+    try testing.expect(created.gre_remote.?.eql(try types.parseIP("2001:db8::2")));
+}
+
+test "linkAdd netkit creates the named peer" {
+    if (skipUnlessRoot()) return error.SkipZigTest;
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+
+    var peer = types.PeerAttrs{};
+    peer.setName("zt_nk1");
+
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_nk0");
+    attrs.link_type = .netkit;
+    attrs.netkit_mode = .l3;
+    attrs.netkit_peer_policy = .blackhole;
+    attrs.peer = peer;
+    netlink.linkAdd(&sock, &attrs) catch return error.SkipZigTest;
+
+    const primary = try netlink.linkByName(&sock, "zt_nk0");
+    defer netlink.linkDel(&sock, primary.index) catch {};
+
+    try testing.expectEqual(types.LinkType.netkit, primary.link_type);
+    try testing.expect(primary.netkit_primary);
+    try testing.expectEqual(types.NetkitMode.l3, primary.netkit_mode);
+    try testing.expectEqual(types.NetkitPolicy.blackhole, primary.netkit_peer_policy);
+
+    const peer_link = try netlink.linkByName(&sock, "zt_nk1");
+    try testing.expectEqual(types.LinkType.netkit, peer_link.link_type);
+    try testing.expect(!peer_link.netkit_primary);
+}
+
+test "linkAdd and linkDel persistent tap" {
+    if (skipUnlessRoot()) return error.SkipZigTest;
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_tap0");
+    attrs.link_type = .tuntap;
+    attrs.tuntap_mode = .tap;
+    netlink.linkAdd(&sock, &attrs) catch |err| switch (err) {
+        error.TunOpenFailed => return error.SkipZigTest,
+        else => return err,
+    };
+
+    const created = try netlink.linkByName(&sock, "zt_tap0");
+    try testing.expectEqual(types.LinkType.tuntap, created.link_type);
+    try testing.expectEqual(types.TuntapMode.tap, created.tuntap_mode);
+    try testing.expect(!created.tuntap_non_persist);
+
+    try netlink.linkDel(&sock, created.index);
+    try testing.expectError(error.LinkNotFound, netlink.linkByName(&sock, "zt_tap0"));
+}
+
+test "linkAddTuntap multi-queue hands out one descriptor per queue" {
+    if (skipUnlessRoot()) return error.SkipZigTest;
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_tapmq%d");
+    attrs.link_type = .tuntap;
+    attrs.tuntap_mode = .tap;
+    attrs.tuntap_queues = 3;
+    attrs.tuntap_non_persist = true;
+
+    var fds: [3]std.posix.fd_t = undefined;
+    netlink.linkAddTuntap(&attrs, &fds) catch |err| switch (err) {
+        error.TunOpenFailed => return error.SkipZigTest,
+        else => return err,
+    };
+    var open_fds: usize = fds.len;
+    defer for (fds[0..open_fds]) |fd| {
+        _ = std.os.linux.close(fd);
+    };
+
+    // The kernel expanded the name template.
+    try testing.expect(std.mem.indexOfScalar(u8, attrs.getName(), '%') == null);
+    try testing.expect(std.mem.startsWith(u8, attrs.getName(), "zt_tapmq"));
+
+    var name_buf: [16]u8 = undefined;
+    const name = name_buf[0..attrs.getName().len];
+    @memcpy(name, attrs.getName());
+
+    const created = try netlink.linkByName(&sock, name);
+    try testing.expectEqual(@as(u16, 3), created.tuntap_queues);
+
+    // A non-persistent device goes away with its last descriptor.
+    for (fds) |fd| _ = std.os.linux.close(fd);
+    open_fds = 0;
+    try testing.expectError(error.LinkNotFound, netlink.linkByName(&sock, name));
+}
+
+test "linkAdd tuntap with an oversized name fails without creating a device" {
+    if (skipUnlessRoot()) return error.SkipZigTest;
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+
+    var attrs = types.LinkAttrs{};
+    attrs.link_type = .tuntap;
+    attrs.name = "zt_tap_too_long0".*;
+    attrs.name_len = 16;
+    try testing.expectError(error.NameTooLong, netlink.linkAdd(&sock, &attrs));
+    try testing.expectError(error.LinkNotFound, netlink.linkByName(&sock, "zt_tap_too_long"));
+}
+
+fn findNexthop(nexthops: []const types.Nexthop, id: u32) ?types.Nexthop {
+    for (nexthops) |nh| {
+        if (nh.id == id) return nh;
+    }
+    return null;
+}
+
+test "nexthopAdd, nexthopList, nexthopReplace and nexthopDel" {
+    if (skipUnlessRoot()) return error.SkipZigTest;
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+
+    const dev = try addDummyWithAddr(&sock, "zt_nh0", .{ 10, 211, 0, 1 });
+    defer netlink.linkDel(&sock, dev) catch {};
+
+    var nh = types.Nexthop{
+        .id = 0x7a740001,
+        .oif = @intCast(dev),
+        .gateway = .{ .v4 = .{ 10, 211, 0, 2 } },
+        .protocol = .static_,
+    };
+    try netlink.nexthopAdd(&sock, &nh);
+    defer netlink.nexthopDel(&sock, &nh) catch {};
+
+    // Adding the same id again is refused; replacing it is not.
+    try testing.expectError(error.NetlinkError, netlink.nexthopAdd(&sock, &nh));
+
+    {
+        const nexthops = try netlink.nexthopList(&sock, testing.allocator);
+        defer testing.allocator.free(nexthops);
+        const found = findNexthop(nexthops, nh.id).?;
+        try testing.expectEqual(@as(u32, @intCast(dev)), found.oif);
+        try testing.expect(found.gateway.?.eql(.{ .v4 = .{ 10, 211, 0, 2 } }));
+        try testing.expectEqual(types.RouteProtocol.static_, found.protocol);
+        try testing.expect(!found.blackhole);
+    }
+
+    nh.gateway = .{ .v4 = .{ 10, 211, 0, 3 } };
+    try netlink.nexthopReplace(&sock, &nh);
+    {
+        const nexthops = try netlink.nexthopList(&sock, testing.allocator);
+        defer testing.allocator.free(nexthops);
+        try testing.expect(findNexthop(nexthops, nh.id).?.gateway.?.eql(.{ .v4 = .{ 10, 211, 0, 3 } }));
+    }
+
+    try netlink.nexthopDel(&sock, &nh);
+    {
+        const nexthops = try netlink.nexthopList(&sock, testing.allocator);
+        defer testing.allocator.free(nexthops);
+        try testing.expect(findNexthop(nexthops, nh.id) == null);
+    }
+}
+
+test "blackhole nexthop" {
+    if (skipUnlessRoot()) return error.SkipZigTest;
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+
+    const nh = types.Nexthop{ .id = 0x7a740002, .blackhole = true };
+    try netlink.nexthopAdd(&sock, &nh);
+    defer netlink.nexthopDel(&sock, &nh) catch {};
+
+    const nexthops = try netlink.nexthopList(&sock, testing.allocator);
+    defer testing.allocator.free(nexthops);
+    const found = findNexthop(nexthops, nh.id).?;
+    try testing.expect(found.blackhole);
+    try testing.expect(found.gateway == null);
+}
+
+test "resilient nexthop group and a route through it" {
+    if (skipUnlessRoot()) return error.SkipZigTest;
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+
+    const dev = try addDummyWithAddr(&sock, "zt_nh1", .{ 10, 212, 0, 1 });
+    defer netlink.linkDel(&sock, dev) catch {};
+
+    const first = types.Nexthop{ .id = 0x7a740011, .oif = @intCast(dev), .gateway = .{ .v4 = .{ 10, 212, 0, 2 } } };
+    const second = types.Nexthop{ .id = 0x7a740012, .oif = @intCast(dev), .gateway = .{ .v4 = .{ 10, 212, 0, 3 } } };
+    try netlink.nexthopAdd(&sock, &first);
+    defer netlink.nexthopDel(&sock, &first) catch {};
+    try netlink.nexthopAdd(&sock, &second);
+    defer netlink.nexthopDel(&sock, &second) catch {};
+
+    var group = types.Nexthop{
+        .id = 0x7a740013,
+        .group_type = nl.NEXTHOP_GRP_TYPE_RES,
+        .resilient = .{ .buckets = 8, .idle_timer = 60, .unbalanced_timer = 300 },
+    };
+    try group.setGroup(&.{ .{ .id = first.id, .weight = 1 }, .{ .id = second.id, .weight = 3 } });
+    try netlink.nexthopAdd(&sock, &group);
+    defer netlink.nexthopDel(&sock, &group) catch {};
+
+    {
+        const nexthops = try netlink.nexthopList(&sock, testing.allocator);
+        defer testing.allocator.free(nexthops);
+        const found = findNexthop(nexthops, group.id).?;
+        try testing.expectEqual(nl.NEXTHOP_GRP_TYPE_RES, found.group_type);
+        try testing.expectEqual(@as(usize, 2), found.getGroup().len);
+        try testing.expectEqual(first.id, found.getGroup()[0].id);
+        try testing.expectEqual(@as(u16, 1), found.getGroup()[0].weight);
+        try testing.expectEqual(second.id, found.getGroup()[1].id);
+        try testing.expectEqual(@as(u16, 3), found.getGroup()[1].weight);
+        try testing.expectEqual(@as(u16, 8), found.resilient.?.buckets);
+        try testing.expectEqual(@as(u32, 60), found.resilient.?.idle_timer);
+        try testing.expectEqual(@as(u32, 300), found.resilient.?.unbalanced_timer);
+    }
+
+    const route_val = types.Route{
+        .dst = .{ .ip = .{ .v4 = .{ 10, 213, 0, 0 } }, .prefix_len = 24 },
+        .nh_id = group.id,
+    };
+    try netlink.routeAdd(&sock, &route_val);
+    defer netlink.routeDel(&sock, &route_val) catch {};
+
+    const routes = try netlink.routeList(&sock, nl.FAMILY_V4, testing.allocator);
+    defer testing.allocator.free(routes);
+    var found_route = false;
+    for (routes) |r| {
+        const dst = r.dst orelse continue;
+        if (dst.ip.eql(.{ .v4 = .{ 10, 213, 0, 0 } })) {
+            try testing.expectEqual(group.id, r.nh_id);
+            found_route = true;
+        }
+    }
+    try testing.expect(found_route);
+}
+
+test "multipath route lists both nexthops" {
+    if (skipUnlessRoot()) return error.SkipZigTest;
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+
+    const dev_a = try addDummyWithAddr(&sock, "zt_mp0", .{ 10, 214, 0, 1 });
+    defer netlink.linkDel(&sock, dev_a) catch {};
+    const dev_b = try addDummyWithAddr(&sock, "zt_mp1", .{ 10, 215, 0, 1 });
+    defer netlink.linkDel(&sock, dev_b) catch {};
+
+    var route_val = types.Route{ .dst = .{ .ip = .{ .v4 = .{ 10, 216, 0, 0 } }, .prefix_len = 24 } };
+    try route_val.setMultipath(&.{
+        .{ .link_index = dev_a, .gw = .{ .v4 = .{ 10, 214, 0, 2 } } },
+        .{ .link_index = dev_b, .hops = 1, .gw = .{ .v4 = .{ 10, 215, 0, 2 } } },
+    });
+    try netlink.routeAdd(&sock, &route_val);
+    defer netlink.routeDel(&sock, &route_val) catch {};
+
+    const routes = try netlink.routeList(&sock, nl.FAMILY_V4, testing.allocator);
+    defer testing.allocator.free(routes);
+    var found = false;
+    for (routes) |r| {
+        const dst = r.dst orelse continue;
+        if (!dst.ip.eql(.{ .v4 = .{ 10, 216, 0, 0 } })) continue;
+        const nexthops = r.getMultipath();
+        try testing.expectEqual(@as(usize, 2), nexthops.len);
+        try testing.expectEqual(dev_a, nexthops[0].link_index);
+        try testing.expect(nexthops[0].gw.?.eql(.{ .v4 = .{ 10, 214, 0, 2 } }));
+        try testing.expectEqual(dev_b, nexthops[1].link_index);
+        try testing.expectEqual(@as(u8, 1), nexthops[1].hops);
+        found = true;
+    }
+    try testing.expect(found);
+}
+
+test "multipath IPv4 route through an on-link IPv4 via" {
+    if (skipUnlessRoot()) return error.SkipZigTest;
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+
+    const dev = try addDummyWithAddr(&sock, "zt_via0", .{ 10, 217, 0, 1 });
+    defer netlink.linkDel(&sock, dev) catch {};
+
+    var route_val = types.Route{
+        .link_index = dev,
+        .dst = .{ .ip = .{ .v4 = .{ 192, 168, 99, 0 } }, .prefix_len = 24 },
+    };
+    try route_val.setMultipath(&.{
+        .{ .link_index = dev, .flags = nl.RTNH_F_ONLINK, .via = .{ .v4 = .{ 1, 1, 1, 1 } } },
+    });
+    try netlink.routeAdd(&sock, &route_val);
+
+    {
+        const routes = try netlink.routeList(&sock, nl.FAMILY_V4, testing.allocator);
+        defer testing.allocator.free(routes);
+        var count: usize = 0;
+        for (routes) |r| {
+            const dst = r.dst orelse continue;
+            if (dst.ip.eql(.{ .v4 = .{ 192, 168, 99, 0 } })) count += 1;
+        }
+        try testing.expectEqual(@as(usize, 1), count);
+    }
+
+    try netlink.routeDel(&sock, &route_val);
+
+    const routes = try netlink.routeList(&sock, nl.FAMILY_V4, testing.allocator);
+    defer testing.allocator.free(routes);
+    for (routes) |r| {
+        const dst = r.dst orelse continue;
+        try testing.expect(!dst.ip.eql(.{ .v4 = .{ 192, 168, 99, 0 } }));
+    }
+}
+
+test "blackhole default route in a private table" {
+    if (skipUnlessRoot()) return error.SkipZigTest;
+
+    var sock = try openNetlinkRoute();
+    defer sock.close();
+
+    const route_val = types.Route{
+        .dst = .{ .ip = .{ .v4 = .{ 0, 0, 0, 0 } }, .prefix_len = 0 },
+        .type_ = nl.RTN_BLACKHOLE,
+        .table = 31337,
+    };
+    try netlink.routeAdd(&sock, &route_val);
+
+    {
+        const routes = try netlink.routeList(&sock, nl.FAMILY_V4, testing.allocator);
+        defer testing.allocator.free(routes);
+        var found = false;
+        for (routes) |r| {
+            if (r.table == 31337 and r.type_ == nl.RTN_BLACKHOLE) found = true;
+        }
+        try testing.expect(found);
+    }
+
+    try netlink.routeDel(&sock, &route_val);
 }
