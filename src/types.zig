@@ -179,6 +179,18 @@ pub const LinkAttrs = struct {
     vxlan_id: u32 = 0,
     vxlan_vni_filter: ?bool = null,
 
+    // Administratively up (`ip link set up`).
+    pub fn isUp(self: *const LinkAttrs) bool {
+        return self.raw_flags & nl.IFF_UP != 0;
+    }
+
+    // The physical layer is up: the cable is plugged in and the link partner
+    // is there. Independent of `isUp` only in principle; a link that is
+    // administratively down reports no carrier.
+    pub fn hasCarrier(self: *const LinkAttrs) bool {
+        return self.raw_flags & nl.IFF_LOWER_UP != 0;
+    }
+
     pub fn getName(self: *const LinkAttrs) []const u8 {
         return self.name[0..self.name_len];
     }

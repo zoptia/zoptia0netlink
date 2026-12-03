@@ -2,7 +2,6 @@ const std = @import("std");
 const nl = @import("nl.zig");
 const types = @import("types.zig");
 const linux = std.os.linux;
-const posix = std.posix;
 const native_endian = @import("builtin").target.cpu.arch.endian();
 
 pub const LinkAddError = error{
@@ -343,7 +342,7 @@ pub fn tuntapIfFlags(attrs: *const types.LinkAttrs) u16 {
 //
 // On success `attrs` holds the name the kernel gave the device, which differs
 // from the requested one for an empty name or a template such as "tap%d".
-pub fn linkAddTuntap(attrs: *types.LinkAttrs, fds_out: ?[]posix.fd_t) LinkAddError!void {
+pub fn linkAddTuntap(attrs: *types.LinkAttrs, fds_out: ?[]linux.fd_t) LinkAddError!void {
     const name = attrs.getName();
     if (name.len >= nl.IFNAMSIZ) return error.NameTooLong;
 
@@ -358,8 +357,8 @@ pub fn linkAddTuntap(attrs: *types.LinkAttrs, fds_out: ?[]posix.fd_t) LinkAddErr
     var req: TunIfReq = .{ .flags = tuntapIfFlags(attrs) };
     @memcpy(req.name[0..name.len], name);
 
-    var local_fds: [8]posix.fd_t = undefined;
-    const fds: []posix.fd_t = if (fds_out) |out| out[0..queues] else blk: {
+    var local_fds: [8]linux.fd_t = undefined;
+    const fds: []linux.fd_t = if (fds_out) |out| out[0..queues] else blk: {
         if (queues > local_fds.len) return error.InvalidArgument;
         break :blk local_fds[0..queues];
     };
@@ -372,7 +371,7 @@ pub fn linkAddTuntap(attrs: *types.LinkAttrs, fds_out: ?[]posix.fd_t) LinkAddErr
     for (fds, 0..) |*slot, i| {
         const open_rc = linux.open("/dev/net/tun", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
         if (linux.errno(open_rc) != .SUCCESS) return error.TunOpenFailed;
-        const fd: posix.fd_t = @intCast(open_rc);
+        const fd: linux.fd_t = @intCast(open_rc);
         slot.* = fd;
         opened += 1;
 

@@ -72,6 +72,7 @@ extension patterns of the zoptia0netlink library.
 | `neigh.zig`    | ~190  | Neighbor add/set/append/delete/list |
 | `nexthop.zig`  | ~225  | Nexthop object and group add/replace/delete/list |
 | `rule.zig`     | ~460  | Policy routing rules |
+| `subscribe.zig`| ~200  | Kernel notifications: link, address, route and neighbor events |
 | `qdisc.zig`    | ~1870 | Traffic control qdiscs and classes, handles, scheduler clock |
 | `filter.zig`   | ~2170 | Traffic control filters, actions and chains |
 | `conntrack.zig`| ~1070 | Connection tracking over `NETLINK_NETFILTER` |
@@ -399,7 +400,7 @@ Follow the structure of the existing domain modules:
 
 ```zig
 // 1. Define error set
-pub const RuleError = error{ ... } || std.posix.SocketError || std.posix.BindError;
+pub const RuleError = error{ NetlinkError, SendFailed, RecvFailed, ... };
 
 // 2. Write operation: build request, execute, ignore result
 pub fn ruleAdd(sock: *nl.NetlinkSocket, rule: *const types.Rule) RuleError!void {

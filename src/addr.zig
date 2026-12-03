@@ -156,69 +156,75 @@ pub fn addrList(sock: *nl.NetlinkSocket, link_index: i32, family: u8, allocator:
     errdefer addrs.deinit(allocator);
 
     for (msgs) |data| {
-        if (data.len < @sizeOf(nl.IfAddrMsg)) continue;
-
-        var addr_msg_buf: nl.IfAddrMsg = undefined;
-        @memcpy(std.mem.asBytes(&addr_msg_buf), data[0..@sizeOf(nl.IfAddrMsg)]);
-        const addr_msg = &addr_msg_buf;
-
+        const addr = parseAddrMsg(data) orelse continue;
         // filter by link index (0 = all)
-        if (link_index != 0 and @as(i32, @bitCast(addr_msg.index)) != link_index) continue;
-
-        var addr = types.Addr{
-            .ip = .{ .v4 = .{ 0, 0, 0, 0 } },
-            .prefix_len = addr_msg.prefixlen,
-            .scope = addr_msg.scope,
-            .link_index = @bitCast(addr_msg.index),
-        };
-        addr.flags = addr_msg.flags;
-
-        // parse attributes
-        const attr_data = data[@sizeOf(nl.IfAddrMsg)..];
-        var iter = nl.parseAttrs(attr_data);
-        var has_local = false;
-
-        while (iter.next()) |attr| {
-            switch (attr.type_) {
-                nl.IFA_ADDRESS => {
-                    if (!has_local) {
-                        addr.ip = nl.Address.fromSlice(attr.data) catch continue;
-                    }
-                    if (attr.data.len == 4 or attr.data.len == 16) {
-                        // might be peer address if different from local
-                    }
-                },
-                nl.IFA_LOCAL => {
-                    addr.ip = nl.Address.fromSlice(attr.data) catch continue;
-                    has_local = true;
-                },
-                nl.IFA_LABEL => {
-                    const end = std.mem.indexOfScalar(u8, attr.data, 0) orelse attr.data.len;
-                    addr.setLabel(attr.data[0..end]);
-                },
-                nl.IFA_BROADCAST => {
-                    addr.broadcast = nl.Address.fromSlice(attr.data) catch null;
-                },
-                nl.IFA_CACHEINFO => {
-                    if (attr.data.len >= @sizeOf(nl.IfaCacheInfo)) {
-                        var cache: nl.IfaCacheInfo = undefined;
-                        @memcpy(std.mem.asBytes(&cache), attr.data[0..@sizeOf(nl.IfaCacheInfo)]);
-                        addr.preferred_lft = cache.prefered;
-                        addr.valid_lft = cache.valid;
-                    }
-                },
-                nl.IFA_FLAGS => {
-                    if (attr.data.len >= 4) addr.flags = nl.readUint32(attr.data);
-                },
-                nl.IFA_PROTO => {
-                    if (attr.data.len >= 1) addr.protocol = attr.data[0];
-                },
-                else => {},
-            }
-        }
-
+        if (link_index != 0 and addr.link_index != link_index) continue;
         try addrs.append(allocator, addr);
     }
 
     return try addrs.toOwnedSlice(allocator);
+}
+
+// Decode one RTM_NEWADDR / RTM_DELADDR payload (ifaddrmsg plus attributes).
+// Returns null if it is shorter than the ifaddrmsg header.
+pub fn parseAddrMsg(data: []const u8) ?types.Addr {
+    if (data.len < @sizeOf(nl.IfAddrMsg)) return null;
+
+    var addr_msg_buf: nl.IfAddrMsg = undefined;
+    @memcpy(std.mem.asBytes(&addr_msg_buf), data[0..@sizeOf(nl.IfAddrMsg)]);
+    const addr_msg = &addr_msg_buf;
+
+    var addr = types.Addr{
+        .ip = .{ .v4 = .{ 0, 0, 0, 0 } },
+        .prefix_len = addr_msg.prefixlen,
+        .scope = addr_msg.scope,
+        .link_index = @bitCast(addr_msg.index),
+    };
+    addr.flags = addr_msg.flags;
+
+    // parse attributes
+    const attr_data = data[@sizeOf(nl.IfAddrMsg)..];
+    var iter = nl.parseAttrs(attr_data);
+    var has_local = false;
+
+    while (iter.next()) |attr| {
+        switch (attr.type_) {
+            nl.IFA_ADDRESS => {
+                if (!has_local) {
+                    addr.ip = nl.Address.fromSlice(attr.data) catch continue;
+                }
+                if (attr.data.len == 4 or attr.data.len == 16) {
+                    // might be peer address if different from local
+                }
+            },
+            nl.IFA_LOCAL => {
+                addr.ip = nl.Address.fromSlice(attr.data) catch continue;
+                has_local = true;
+            },
+            nl.IFA_LABEL => {
+                const end = std.mem.indexOfScalar(u8, attr.data, 0) orelse attr.data.len;
+                addr.setLabel(attr.data[0..end]);
+            },
+            nl.IFA_BROADCAST => {
+                addr.broadcast = nl.Address.fromSlice(attr.data) catch null;
+            },
+            nl.IFA_CACHEINFO => {
+                if (attr.data.len >= @sizeOf(nl.IfaCacheInfo)) {
+                    var cache: nl.IfaCacheInfo = undefined;
+                    @memcpy(std.mem.asBytes(&cache), attr.data[0..@sizeOf(nl.IfaCacheInfo)]);
+                    addr.preferred_lft = cache.prefered;
+                    addr.valid_lft = cache.valid;
+                }
+            },
+            nl.IFA_FLAGS => {
+                if (attr.data.len >= 4) addr.flags = nl.readUint32(attr.data);
+            },
+            nl.IFA_PROTO => {
+                if (attr.data.len >= 1) addr.protocol = attr.data[0];
+            },
+            else => {},
+        }
+    }
+
+    return addr;
 }

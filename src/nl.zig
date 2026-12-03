@@ -1,6 +1,5 @@
 const std = @import("std");
 const linux = std.os.linux;
-const posix = std.posix;
 const mem = std.mem;
 const native_endian = @import("builtin").target.cpu.arch.endian();
 
@@ -19,6 +18,26 @@ pub const NETLINK_GENERIC: u32 = 16;
 pub const NETLINK_GET_STRICT_CHK: u32 = 12;
 pub const NETLINK_EXT_ACK: u32 = 11;
 pub const SOL_NETLINK: u32 = 270;
+pub const NETLINK_ADD_MEMBERSHIP: u32 = 1;
+pub const NETLINK_DROP_MEMBERSHIP: u32 = 2;
+
+// rtnetlink multicast groups (enum rtnetlink_groups), for
+// `NetlinkSocket.subscribe` and `addMembership`.
+pub const RTNLGRP_LINK: u32 = 1;
+pub const RTNLGRP_NOTIFY: u32 = 2;
+pub const RTNLGRP_NEIGH: u32 = 3;
+pub const RTNLGRP_TC: u32 = 4;
+pub const RTNLGRP_IPV4_IFADDR: u32 = 5;
+pub const RTNLGRP_IPV4_MROUTE: u32 = 6;
+pub const RTNLGRP_IPV4_ROUTE: u32 = 7;
+pub const RTNLGRP_IPV4_RULE: u32 = 8;
+pub const RTNLGRP_IPV6_IFADDR: u32 = 9;
+pub const RTNLGRP_IPV6_MROUTE: u32 = 10;
+pub const RTNLGRP_IPV6_ROUTE: u32 = 11;
+pub const RTNLGRP_IPV6_IFINFO: u32 = 12;
+pub const RTNLGRP_IPV6_PREFIX: u32 = 18;
+pub const RTNLGRP_IPV6_RULE: u32 = 19;
+pub const RTNLGRP_NEXTHOP: u32 = 32;
 
 pub const MAX_DUMP_RETRIES: u8 = 10;
 
@@ -402,6 +421,9 @@ pub const IFF_MULTICAST: u32 = 0x1000;
 pub const IFF_NOARP: u32 = 0x80;
 pub const IFF_PROMISC: u32 = 0x100;
 pub const IFF_ALLMULTI: u32 = 0x200;
+pub const IFF_RUNNING: u32 = 0x40;
+pub const IFF_LOWER_UP: u32 = 0x10000;
+pub const IFF_DORMANT: u32 = 0x20000;
 
 // Route protocol values
 pub const RTPROT_UNSPEC: u8 = 0;
@@ -662,7 +684,7 @@ pub const Address = union(enum) {
 };
 
 pub const NetlinkSocket = struct {
-    fd: posix.fd_t,
+    fd: linux.fd_t,
     sa: linux.sockaddr.nl,
     seq: u32 = 0,
     // Buffer holding the most recent kernel-provided extack message
@@ -685,7 +707,7 @@ pub const NetlinkSocket = struct {
             protocol,
         );
         if (linux.errno(sock_rc) != .SUCCESS) return error.SocketOpenFailed;
-        const fd: posix.fd_t = @intCast(sock_rc);
+        const fd: linux.fd_t = @intCast(sock_rc);
         errdefer _ = linux.close(fd);
 
         var sa = linux.sockaddr.nl{
@@ -706,11 +728,79 @@ pub const NetlinkSocket = struct {
         return fromBoundFd(fd, sa);
     }
 
+    // Open a socket that receives the kernel's notifications for the given
+    // multicast groups (`RTNLGRP_*` on a NETLINK_ROUTE socket). Read them with
+    // `receiveEvents`, or use `subscribe.Subscription` for decoded events.
+    // Keep such a socket for notifications only: a request sent on it would
+    // find notifications mixed into its replies.
+    pub fn subscribe(protocol: u32, groups: []const u32) !NetlinkSocket {
+        var sock = try open(protocol);
+        errdefer sock.close();
+        for (groups) |group| try sock.addMembership(group);
+        return sock;
+    }
+
+    pub fn addMembership(self: *NetlinkSocket, group: u32) !void {
+        return self.setMembership(NETLINK_ADD_MEMBERSHIP, group);
+    }
+
+    pub fn dropMembership(self: *NetlinkSocket, group: u32) !void {
+        return self.setMembership(NETLINK_DROP_MEMBERSHIP, group);
+    }
+
+    fn setMembership(self: *NetlinkSocket, option: u32, group: u32) !void {
+        var value: u32 = group;
+        const rc = linux.setsockopt(self.fd, SOL_NETLINK, option, @ptrCast(&value), @sizeOf(u32));
+        if (linux.errno(rc) != .SUCCESS) return error.MembershipFailed;
+    }
+
+    // Wait up to `timeout_ms` milliseconds (null: forever) for the socket to
+    // become readable. Returns false on timeout.
+    pub fn waitReadable(self: *NetlinkSocket, timeout_ms: ?u31) !bool {
+        var fds = [1]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
+        while (true) {
+            const rc = linux.poll(&fds, 1, if (timeout_ms) |ms| @as(i32, ms) else -1);
+            switch (linux.errno(rc)) {
+                .SUCCESS => return rc != 0,
+                .INTR => continue,
+                else => return error.RecvFailed,
+            }
+        }
+    }
+
+    // Receive one datagram of notifications into `buf` and return the part
+    // of `buf` that holds it; walk it with `messages`. Blocks until one
+    // arrives. Errors:
+    //   Overrun           the kernel dropped notifications because the socket
+    //                     buffer was full; the caller's view may be stale and
+    //                     should be rebuilt from a fresh dump
+    //   MessageTruncated  `buf` was too small for the datagram
+    // Datagrams not sent by the kernel are discarded.
+    pub fn receiveEvents(self: *NetlinkSocket, buf: []u8) ![]u8 {
+        while (true) {
+            var from_sa: linux.sockaddr.nl = undefined;
+            var from_len: u32 = @sizeOf(linux.sockaddr.nl);
+            // With MSG_TRUNC the kernel reports the real datagram length.
+            const rc = linux.recvfrom(self.fd, buf.ptr, buf.len, linux.MSG.TRUNC, @ptrCast(&from_sa), &from_len);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                .NOBUFS => return error.Overrun,
+                .AGAIN => return error.WouldBlock,
+                else => return error.RecvFailed,
+            }
+            const n: usize = @intCast(rc);
+            if (n > buf.len) return error.MessageTruncated;
+            if (from_sa.pid != 0) continue;
+            return buf[0..n];
+        }
+    }
+
     // Wrap an already-open, already-bound AF_NETLINK socket, for example one
     // opened in another network namespace or received from a supervisor. The
     // port id is read back from the socket. The caller keeps ownership until
     // this returns successfully; afterwards `close` closes the fd.
-    pub fn fromFd(fd: posix.fd_t) !NetlinkSocket {
+    pub fn fromFd(fd: linux.fd_t) !NetlinkSocket {
         var bound_sa: linux.sockaddr.nl = undefined;
         var sa_len: u32 = @sizeOf(linux.sockaddr.nl);
         const rc = linux.getsockname(fd, @ptrCast(&bound_sa), &sa_len);
@@ -721,7 +811,7 @@ pub const NetlinkSocket = struct {
         return fromBoundFd(fd, .{ .pid = bound_sa.pid, .groups = 0 });
     }
 
-    fn fromBoundFd(fd: posix.fd_t, sa: linux.sockaddr.nl) NetlinkSocket {
+    fn fromBoundFd(fd: linux.fd_t, sa: linux.sockaddr.nl) NetlinkSocket {
         var sock: NetlinkSocket = .{
             .fd = fd,
             .sa = sa,
@@ -1139,6 +1229,42 @@ pub fn readInt32(data: []const u8) i32 {
 
 pub fn asBytes(comptime T: type, val: *const T) []const u8 {
     return std.mem.asBytes(val);
+}
+
+// One netlink message inside a received datagram.
+pub const Message = struct {
+    type_: u16,
+    flags: u16,
+    seq: u32,
+    pid: u32,
+    // The payload after the netlink header.
+    data: []const u8,
+};
+
+// Walks the netlink messages of one datagram. Stops at the first message
+// whose length does not fit the remaining bytes.
+pub const MessageIterator = struct {
+    buf: []const u8,
+    offset: usize = 0,
+
+    pub fn next(self: *MessageIterator) ?Message {
+        const rest = self.buf[self.offset..];
+        if (rest.len < @sizeOf(NlMsgHdr)) return null;
+        const hdr = bytesAsValue(NlMsgHdr, rest);
+        if (hdr.len < @sizeOf(NlMsgHdr) or hdr.len > rest.len) return null;
+        self.offset += @min(nlmsgAlign(hdr.len), rest.len);
+        return .{
+            .type_ = hdr.type_,
+            .flags = hdr.flags,
+            .seq = hdr.seq,
+            .pid = hdr.pid,
+            .data = rest[@sizeOf(NlMsgHdr)..hdr.len],
+        };
+    }
+};
+
+pub fn messages(datagram: []const u8) MessageIterator {
+    return .{ .buf = datagram };
 }
 
 pub fn bytesAsValue(comptime T: type, data: []const u8) T {

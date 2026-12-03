@@ -10,6 +10,7 @@ pub const link = @import("link.zig");
 pub const addr = @import("addr.zig");
 pub const route = @import("route.zig");
 pub const neigh = @import("neigh.zig");
+pub const subscribe = @import("subscribe.zig");
 pub const nexthop = @import("nexthop.zig");
 pub const rule = @import("rule.zig");
 pub const ipset = @import("ipset.zig");
@@ -155,6 +156,10 @@ pub const chainList = filter.chainList;
 pub const GenlFamily = genl.GenlFamily;
 pub const genlFamilyGet = genl.genlFamilyGet;
 pub const genlFamilyList = genl.genlFamilyList;
+
+// Kernel notifications
+pub const Subscription = subscribe.Subscription;
+pub const Event = subscribe.Event;
 
 // Utility functions
 pub const parseIPNet = types.parseIPNet;

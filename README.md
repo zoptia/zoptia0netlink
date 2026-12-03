@@ -60,6 +60,11 @@
 - `neighDel` -- Delete a neighbor entry
 - `neighList` -- List all neighbor entries, filtered by interface and address family
 
+### Kernel Notifications
+
+- `Subscription` -- Receive link, address, route and neighbor events as they happen (carrier up/down when a cable is plugged in or pulled, addresses added or removed, ...)
+- `LinkAttrs.isUp` / `LinkAttrs.hasCarrier` -- Administrative and physical link state
+
 ### Policy Routing Rules
 
 - `ruleAdd` / `ruleDel` -- Add or delete a rule (`ip rule`)

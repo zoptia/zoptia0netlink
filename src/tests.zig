@@ -4,6 +4,7 @@ const testing = std.testing;
 // Tests of the modules that keep their own test file.
 test {
     _ = @import("tests_rule.zig");
+    _ = @import("tests_subscribe.zig");
     _ = @import("tests_ipset.zig");
     _ = @import("tests_conntrack.zig");
     _ = @import("tests_qdisc.zig");

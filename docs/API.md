@@ -31,7 +31,7 @@ the kernel-assigned port ID and sequence counter.
 
 | Field | Type              | Description                          |
 |-------|-------------------|--------------------------------------|
-| `fd`  | `posix.fd_t`      | File descriptor for the netlink socket |
+| `fd`  | `linux.fd_t`      | File descriptor for the netlink socket |
 | `sa`  | `linux.sockaddr.nl` | Bound socket address (contains `pid`) |
 | `seq` | `u32`             | Monotonically increasing sequence number |
 
@@ -51,7 +51,7 @@ Opens a netlink socket, binds it, and reads back the kernel-assigned port ID.
 ### `fromFd`
 
 ```zig
-pub fn fromFd(fd: posix.fd_t) !NetlinkSocket
+pub fn fromFd(fd: linux.fd_t) !NetlinkSocket
 ```
 
 Wraps an already-open, already-bound `AF_NETLINK` socket -- for example one
@@ -137,13 +137,13 @@ Creates a new network interface.
 - **Equivalent** -- `ip link add <name> type <type>`
 - **Errors** -- `LinkAddError` (includes `NetlinkError`, `SendFailed`,
   `ShortRead`, `WrongSenderPid`, `InvalidMessage`, `OutOfMemory`,
-  `SocketError`, `GetSockNameFailed`, `Unexpected`, plus `SocketError` and
-  `BindError` from `std.posix`).
+  `SocketError`, `GetSockNameFailed`, `Unexpected`, and the link-specific
+  errors listed in `link.zig`).
 
 ### `linkAddTuntap`
 
 ```zig
-pub fn linkAddTuntap(attrs: *LinkAttrs, fds_out: ?[]posix.fd_t) LinkAddError!void
+pub fn linkAddTuntap(attrs: *LinkAttrs, fds_out: ?[]linux.fd_t) LinkAddError!void
 ```
 
 Creates a TUN/TAP device through `/dev/net/tun`. No netlink socket is involved.
@@ -552,6 +552,46 @@ Notes that apply across them:
 - Rule tunnel ids are sent as the 8-byte big-endian value and the IP protocol
   as one byte, which is what the kernel validates; upstream sends 4 bytes for
   each.
+
+### Kernel notifications
+
+```zig
+var sub = try netlink.Subscription.open(.{ .link = true, .addr_v4 = true });
+defer sub.close();
+
+while (true) {
+    const event = sub.next() catch |err| switch (err) {
+        // Events were lost: rebuild cached state from linkList/addrList.
+        error.Overrun => continue,
+        else => return err,
+    };
+    switch (event) {
+        .link => |l| {
+            if (l.deleted) continue;
+            // Cable plugged in or pulled: isUp() stays true, hasCarrier() flips.
+            std.debug.print("{s}: carrier={}\n", .{ l.attrs.getName(), l.attrs.hasCarrier() });
+        },
+        .addr => |a| std.debug.print("{f}/{d} {s}\n", .{ a.addr.ip, a.addr.prefix_len, if (a.deleted) "removed" else "added" }),
+        else => {},
+    }
+}
+```
+
+- `Subscription.open(groups)` takes `link`, `addr_v4`, `addr_v6`, `route_v4`,
+  `route_v6`, `neigh`, and `extra` for further `nl.RTNLGRP_*` groups. It needs
+  no privileges.
+- `next()` blocks; `nextTimeout(ms)` returns null after `ms` milliseconds
+  (0 only drains what is queued); `fd()` is the socket for your own
+  poll/epoll loop.
+- Events are `link`, `addr`, `route`, `neigh` (each with `deleted`), and
+  `other` for message types that are not decoded.
+- A `Subscription` is about 32 KiB and must stay where it is while in use.
+  Use it only for notifications and a separate `NetlinkSocket` for requests.
+- A notification reports a change, not the full state. A subscriber that
+  starts late should list the current state once after opening.
+- Lower level: `NetlinkSocket.subscribe(protocol, groups)`,
+  `receiveEvents(buf)` and `nl.messages(datagram)` work for any netlink
+  protocol; `subscribe.parseEvent(type, data)` decodes one rtnetlink message.
 
 ### XDP
 

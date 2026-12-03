@@ -141,7 +141,9 @@ pub fn neighList(sock: *nl.NetlinkSocket, link_index: i32, family: u8, allocator
     return try neighs.toOwnedSlice(allocator);
 }
 
-fn parseNeighMsg(data: []const u8) types.Neigh {
+// Decode one RTM_NEWNEIGH / RTM_DELNEIGH payload (ndmsg plus attributes).
+// `data` must hold at least the ndmsg header.
+pub fn parseNeighMsg(data: []const u8) types.Neigh {
     var msg_buf: nl.NdMsg = undefined;
     @memcpy(std.mem.asBytes(&msg_buf), data[0..@sizeOf(nl.NdMsg)]);
     const msg = &msg_buf;
