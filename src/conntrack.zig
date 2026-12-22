@@ -88,6 +88,20 @@ pub const CTA_FILTER: u16 = 25;
 pub const CTA_STATUS_MASK: u16 = 26;
 pub const CTA_TIMESTAMP_EVENT: u16 = 27;
 
+// enum ctattr_expect: the attributes of the expect table, which has a
+// numbering of its own.
+pub const CTA_EXPECT_MASTER: u16 = 1;
+pub const CTA_EXPECT_TUPLE: u16 = 2;
+pub const CTA_EXPECT_MASK: u16 = 3;
+pub const CTA_EXPECT_TIMEOUT: u16 = 4;
+pub const CTA_EXPECT_ID: u16 = 5;
+pub const CTA_EXPECT_HELP_NAME: u16 = 6;
+pub const CTA_EXPECT_ZONE: u16 = 7;
+pub const CTA_EXPECT_FLAGS: u16 = 8;
+pub const CTA_EXPECT_CLASS: u16 = 9;
+pub const CTA_EXPECT_NAT: u16 = 10;
+pub const CTA_EXPECT_FN: u16 = 11;
+
 // enum ctattr_tuple
 pub const CTA_TUPLE_IP: u16 = 1;
 pub const CTA_TUPLE_PROTO: u16 = 2;
@@ -411,7 +425,9 @@ fn writeTimestamp(writer: anytype, ns: u64) !void {
 }
 
 // conntrackTableList returns the flows of a table for one address family
-// (nl.FAMILY_ALL lists every family). The caller frees the slice.
+// (nl.FAMILY_ALL lists every family). An entry of the expect table has the
+// original tuple of its master flow in `forward`, the expected tuple in
+// `reverse`, and a timeout. The caller frees the slice.
 // Equivalent to: `conntrack -L [table] -f $family`
 pub fn conntrackTableList(
     sock: *nl.NetlinkSocket,
@@ -421,7 +437,7 @@ pub fn conntrackTableList(
 ) ![]ConntrackFlow {
     var req = nl.NetlinkRequest.init(msgType(table, IPCTNL_MSG_CT_GET), nl.NLM_F_DUMP);
     buildDumpRequest(&req, family, null);
-    return dumpFlows(sock, &req, allocator, null);
+    return dumpFlows(sock, &req, allocator, table, null);
 }
 
 // conntrackTableListByZone returns the flows of the conntrack table that are
@@ -441,13 +457,13 @@ pub fn conntrackTableListByZone(
 
     // Kernels before 6.8 accept CTA_ZONE in a dump but ignore it and return
     // the whole table, so the result is always filtered again here.
-    return dumpFlows(sock, &req, allocator, zone) catch |err| {
+    return dumpFlows(sock, &req, allocator, table, zone) catch |err| {
         // Kernels built without conntrack zones reject CTA_ZONE. Every flow
         // is in zone 0 there: dump everything and rely on the filter.
         if (err != error.NetlinkError or sock.last_errno != EOPNOTSUPP) return err;
         var full = nl.NetlinkRequest.init(msgType(table, IPCTNL_MSG_CT_GET), nl.NLM_F_DUMP);
         buildDumpRequest(&full, nl.FAMILY_ALL, null);
-        return dumpFlows(sock, &full, allocator, zone);
+        return dumpFlows(sock, &full, allocator, table, zone);
     };
 }
 
@@ -459,7 +475,8 @@ pub fn conntrackTableFlush(sock: *nl.NetlinkSocket, table: ConntrackTableType) C
     return execute(sock, &req);
 }
 
-// conntrackCreate inserts a new flow.
+// conntrackCreate inserts a flow. A flow with the same original tuple and
+// zone that already exists is updated instead.
 // Equivalent to: `conntrack -I [table] ...`
 pub fn conntrackCreate(
     sock: *nl.NetlinkSocket,
@@ -523,7 +540,7 @@ pub fn conntrackDeleteFilters(
     var deleted: usize = 0;
     var failed: usize = 0;
     for (msgs) |data| {
-        const flow = parseFlowMsg(data) orelse continue;
+        const flow = parseTableMsg(table, data) orelse continue;
         if (!matchesAny(filters, &flow)) continue;
 
         var req = nl.NetlinkRequest.init(msgType(table, IPCTNL_MSG_CT_DELETE), nl.NLM_F_ACK);
@@ -555,6 +572,7 @@ fn dumpFlows(
     sock: *nl.NetlinkSocket,
     req: *nl.NetlinkRequest,
     allocator: std.mem.Allocator,
+    table: ConntrackTableType,
     zone: ?u16,
 ) ![]ConntrackFlow {
     const msgs = try req.executeAlloc(sock, allocator);
@@ -567,7 +585,7 @@ fn dumpFlows(
     errdefer flows.deinit(allocator);
 
     for (msgs) |data| {
-        const flow = parseFlowMsg(data) orelse continue;
+        const flow = parseTableMsg(table, data) orelse continue;
         if (zone) |z| {
             if (flow.zoneId() != z) continue;
         }
@@ -787,6 +805,36 @@ pub fn parseFlowMsg(data: []const u8) ?ConntrackFlow {
     return flow;
 }
 
+fn parseTableMsg(table: ConntrackTableType, data: []const u8) ?ConntrackFlow {
+    return switch (table) {
+        .conntrack => parseFlowMsg(data),
+        .expect => parseExpectMsg(data),
+    };
+}
+
+// Decode a message of the expect table (nfgenmsg followed by attributes):
+// the master's original tuple into `forward`, the expected tuple into
+// `reverse`, the timeout and the zone. Everything else keeps its default.
+// Returns null for a message too short to hold the header.
+pub fn parseExpectMsg(data: []const u8) ?ConntrackFlow {
+    if (data.len < @sizeOf(nl.NfGenMsg)) return null;
+    const msg = nl.bytesAsValue(nl.NfGenMsg, data);
+
+    var flow = ConntrackFlow{ .family = msg.family };
+
+    var iter = nl.parseAttrs(data[@sizeOf(nl.NfGenMsg)..]);
+    while (iter.next()) |attr| {
+        switch (attr.type_) {
+            CTA_EXPECT_MASTER => parseTuple(attr.data, &flow.forward),
+            CTA_EXPECT_TUPLE => parseTuple(attr.data, &flow.reverse),
+            CTA_EXPECT_TIMEOUT => flow.timeout = readBE(u32, attr.data) orelse continue,
+            CTA_EXPECT_ZONE => flow.zone = readBE(u16, attr.data) orelse continue,
+            else => {},
+        }
+    }
+    return flow;
+}
+
 fn readBE(comptime T: type, data: []const u8) ?T {
     if (data.len < @sizeOf(T)) return null;
     return std.mem.readInt(T, data[0..@sizeOf(T)], .big);
@@ -896,8 +944,9 @@ pub const FilterError = error{
 };
 
 // Selects flows. Every criterion that is set must hold for a flow to match;
-// a filter with no criterion matches nothing. The fields may be set directly
-// or through the add* methods, which reject duplicates.
+// a filter with no criterion, or with nothing but an empty label list, matches
+// nothing. The fields may be set directly or through the add* methods, which
+// reject duplicates.
 pub const ConntrackFilter = struct {
     orig_src_ip: ?types.IPNet = null,
     orig_dst_ip: ?types.IPNet = null,
@@ -986,8 +1035,12 @@ pub const ConntrackFilter = struct {
             self.reply_any_ip == null and
             self.orig_src_port == null and self.orig_dst_port == null and
             self.protocol == 0 and self.status == 0 and self.unstatus == 0 and
-            self.match_labels == null and self.unmatch_labels == null and
+            isEmptyList(self.match_labels) and isEmptyList(self.unmatch_labels) and
             self.zone == null;
+    }
+
+    fn isEmptyList(labels: ?[]const []const u8) bool {
+        return if (labels) |l| l.len == 0 else true;
     }
 
     pub fn matchConntrackFlow(self: *const ConntrackFilter, flow: *const ConntrackFlow) bool {

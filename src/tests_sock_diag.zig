@@ -1574,6 +1574,64 @@ test "kernel: UDP sockets over IPv6" {
     try checkUdp(true);
 }
 
+// An IPv4 client connected to a listener on the IPv6 wildcard address: the
+// accepted end is an IPv6 socket with v4-mapped addresses.
+const DualStackPair = struct {
+    listener: linux.fd_t,
+    client: linux.fd_t,
+    server: linux.fd_t,
+    server_ep: sd.Endpoint,
+    client_ep: sd.Endpoint,
+
+    fn open() !DualStackPair {
+        const listener = try inetSocket(true, linux.SOCK.STREAM);
+        errdefer _ = linux.close(listener);
+        try setOpt(listener, linux.IPPROTO.IPV6, IPV6_V6ONLY, 0);
+        try bindTo(listener, .{ .ip = any6, .port = 0 });
+        _ = try sys(linux.listen(listener, 8));
+        const server_ep = sd.Endpoint{ .ip = loopback4, .port = (try localEndpoint(listener)).port };
+
+        const client = try inetSocket(false, linux.SOCK.STREAM);
+        errdefer _ = linux.close(client);
+        try connectTo(client, server_ep);
+        const client_ep = try localEndpoint(client);
+        const server: linux.fd_t = @intCast(try sys(linux.accept4(listener, null, null, linux.SOCK.CLOEXEC)));
+        return .{ .listener = listener, .client = client, .server = server, .server_ep = server_ep, .client_ep = client_ep };
+    }
+
+    fn close(self: *const DualStackPair) void {
+        _ = linux.close(self.client);
+        _ = linux.close(self.server);
+        _ = linux.close(self.listener);
+    }
+};
+
+const IPV6_V6ONLY = 26;
+
+test "kernel: socketGet finds an IPv6 socket by its IPv4 endpoints" {
+    var sock = try openDiag();
+    defer sock.close();
+    const pair = try DualStackPair.open();
+    defer pair.close();
+
+    const inode = try inodeOf(pair.server);
+    const by_v4 = sd.socketGet(&sock, sd.IPPROTO_TCP, pair.server_ep, pair.client_ep) catch |err| return unavailable(&sock, err);
+    try testing.expectEqual(inode, by_v4.inode);
+    try testing.expectEqual(sd.AF_INET6, by_v4.family);
+
+    const by_mapped = try sd.socketGet(
+        &sock,
+        sd.IPPROTO_TCP,
+        .{ .ip = pair.server_ep.ip.toV4Mapped(), .port = pair.server_ep.port },
+        .{ .ip = pair.client_ep.ip.toV4Mapped(), .port = pair.client_ep.port },
+    );
+    try testing.expectEqual(inode, by_mapped.inode);
+
+    // The client end is an IPv4 socket.
+    const client = try sd.socketGet(&sock, sd.IPPROTO_TCP, pair.client_ep, pair.server_ep);
+    try testing.expectEqual(try inodeOf(pair.client), client.inode);
+}
+
 test "kernel: destroying a socket needs privileges" {
     if (linux.getuid() == 0) return error.SkipZigTest;
     var sock = try openDiag();
@@ -1814,8 +1872,7 @@ fn checkDestroyTcp(v6: bool) !void {
     // The listener is untouched, and there is nothing left to destroy.
     const any = if (v6) any6 else any4;
     _ = try sd.socketGet(&sock, sd.IPPROTO_TCP, pair.listen_ep, .{ .ip = any, .port = 0 });
-    try testing.expectError(error.NetlinkError, sd.socketDestroy(&sock, sd.IPPROTO_TCP, pair.client_ep, pair.listen_ep));
-    try testing.expectEqual(ENOENT, sock.last_errno);
+    try testing.expectError(error.NotFound, sd.socketDestroy(&sock, sd.IPPROTO_TCP, pair.client_ep, pair.listen_ep));
 }
 
 test "integration: destroying a TCP socket over IPv4" {
@@ -1853,6 +1910,93 @@ test "integration: destroying a UDP socket over IPv4" {
 test "integration: destroying a UDP socket over IPv6" {
     if (linux.getuid() != 0) return error.SkipZigTest;
     try checkDestroyUdp(true);
+}
+
+// Runs socketDestroy; skips the test on a kernel built without
+// CONFIG_INET_DIAG_DESTROY.
+fn destroy(sock: *nl.NetlinkSocket, protocol: u8, local: sd.Endpoint, remote: sd.Endpoint) !void {
+    sd.socketDestroy(sock, protocol, local, remote) catch |err| {
+        if (err == error.NetlinkError and sock.last_errno == EOPNOTSUPP) return error.SkipZigTest;
+        return err;
+    };
+}
+
+test "integration: destroying an unknown connection spares the listener on its port" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try openDiag();
+    defer sock.close();
+
+    inline for (.{ false, true }) |v6| {
+        const any: sd.Endpoint = .{ .ip = if (v6) any6 else any4, .port = 0 };
+        const stranger: sd.Endpoint = .{ .ip = if (v6) loopback6 else loopback4, .port = 1 };
+
+        const pair = try TcpPair.open(v6);
+        defer pair.close();
+        try testing.expectError(error.NotFound, destroy(&sock, sd.IPPROTO_TCP, pair.listen_ep, stranger));
+        _ = try sd.socketGet(&sock, sd.IPPROTO_TCP, pair.listen_ep, any);
+        // Named by its own endpoints, the listener is destroyed.
+        try destroy(&sock, sd.IPPROTO_TCP, pair.listen_ep, any);
+        try testing.expectError(error.NotFound, sd.socketGet(&sock, sd.IPPROTO_TCP, pair.listen_ep, any));
+
+        const udp = try inetSocket(v6, linux.SOCK.DGRAM);
+        defer _ = linux.close(udp);
+        try bindTo(udp, .{ .ip = stranger.ip, .port = 0 });
+        const udp_ep = try localEndpoint(udp);
+        try testing.expectError(error.NotFound, destroy(&sock, sd.IPPROTO_UDP, udp_ep, stranger));
+        _ = try sd.socketGet(&sock, sd.IPPROTO_UDP, udp_ep, any);
+        try testing.expectEqual(0, try getOpt(udp, linux.SOL.SOCKET, linux.SO.ERROR));
+    }
+}
+
+test "integration: destroying an IPv6 socket by its IPv4 endpoints" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try openDiag();
+    defer sock.close();
+    const pair = try DualStackPair.open();
+    defer pair.close();
+
+    try destroy(&sock, sd.IPPROTO_TCP, pair.server_ep, pair.client_ep);
+    try testing.expectEqual(ECONNABORTED, try getOpt(pair.server, linux.SOL.SOCKET, linux.SO.ERROR));
+}
+
+fn bindToLoopbackDevice(fd: linux.fd_t) anyerror!void {
+    _ = try sys(linux.setsockopt(fd, linux.SOL.SOCKET, linux.SO.BINDTODEVICE, "lo", 3));
+}
+
+test "integration: destroying a socket bound to a device" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try openDiag();
+    defer sock.close();
+    const pair = try TcpPair.openWith(false, bindToLoopbackDevice);
+    defer pair.close();
+
+    try destroy(&sock, sd.IPPROTO_TCP, pair.client_ep, pair.listen_ep);
+    try testing.expectEqual(ECONNABORTED, try getOpt(pair.client, linux.SOL.SOCKET, linux.SO.ERROR));
+}
+
+test "integration: destroying refuses to choose between equal sockets" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try openDiag();
+    defer sock.close();
+
+    var fds: [2]linux.fd_t = undefined;
+    var ep = sd.Endpoint{ .ip = loopback4, .port = 0 };
+    for (&fds, 0..) |*fd, i| {
+        errdefer for (fds[0..i]) |open_fd| {
+            _ = linux.close(open_fd);
+        };
+        fd.* = try inetSocket(false, linux.SOCK.DGRAM);
+        errdefer _ = linux.close(fd.*);
+        try setOpt(fd.*, linux.SOL.SOCKET, linux.SO.REUSEPORT, 1);
+        try bindTo(fd.*, ep);
+        ep = try localEndpoint(fd.*);
+    }
+    defer for (fds) |fd| {
+        _ = linux.close(fd);
+    };
+
+    try testing.expectError(error.MultipleMatches, destroy(&sock, sd.IPPROTO_UDP, ep, .{ .ip = any4, .port = 0 }));
+    for (fds) |fd| try testing.expectEqual(0, try getOpt(fd, linux.SOL.SOCKET, linux.SO.ERROR));
 }
 
 fn xdpSocket() !linux.fd_t {

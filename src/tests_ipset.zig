@@ -886,6 +886,23 @@ test "a built entry decodes back to itself" {
     try testing.expectEqual(entry.mark, parsed.mark);
 }
 
+test "entry request: counters travel only when adding" {
+    const entry = ipset.IPSetEntry{ .ip = .{ .v4 = .{ 10, 0, 0, 1 } }, .packets = 5, .bytes = 0x0102030405060708 };
+    const add = try buildEntry(ipset.IPSET_CMD_ADD, "zt_set", &entry);
+    const packets = findRaw(reqData(&add), ipset.IPSET_ATTR_PACKETS).?;
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0, 5 }, packets.data);
+    try testing.expect(packets.raw_type & NBO != 0);
+    const bytes = findRaw(reqData(&add), ipset.IPSET_ATTR_BYTES).?;
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, bytes.data);
+    try testing.expect(bytes.raw_type & NBO != 0);
+
+    for ([_]u8{ ipset.IPSET_CMD_DEL, ipset.IPSET_CMD_TEST }) |cmd| {
+        const parsed = try ipset.parseIpsetEntry(reqData(&try buildEntry(cmd, "zt_set", &entry)));
+        try testing.expectEqual(null, parsed.packets);
+        try testing.expectEqual(null, parsed.bytes);
+    }
+}
+
 test "over-long and invalid names are rejected, not truncated" {
     const max_name = "0123456789abcdef0123456789abcde"; // 31 bytes: the longest valid name
     const long_name = max_name ++ "f";
@@ -1325,6 +1342,32 @@ test "integration: ipset swap and flush" {
 
     try ipset.ipsetFlush(&sock, set2);
     try expectEntries(&sock, set2, null);
+}
+
+test "integration: ipset entry counters" {
+    if (std.os.linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try openIpsetSocket();
+    defer sock.close();
+
+    const name = "zt_ipset_count";
+    destroyQuietly(&sock, name);
+    try ipset.ipsetCreate(&sock, name, "hash:ip", .{ .counters = true });
+    defer destroyQuietly(&sock, name);
+
+    const entry = ipset.IPSetEntry{ .ip = .{ .v4 = .{ 10, 0, 0, 1 } }, .packets = 5, .bytes = 1 << 40 };
+    try ipset.ipsetAdd(&sock, name, &entry);
+    // Testing for the entry leaves its counters alone.
+    try testing.expect(try ipset.ipsetTest(&sock, name, &entry));
+
+    var result = try ipset.ipsetList(&sock, name, testing.allocator);
+    defer result.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), result.entries.len);
+    try testing.expectEqual(@as(?u64, 5), result.entries[0].packets);
+    try testing.expectEqual(@as(?u64, 1 << 40), result.entries[0].bytes);
+
+    // A listed entry can be deleted and added back as it is.
+    try ipset.ipsetDel(&sock, name, &result.entries[0]);
+    try ipset.ipsetAdd(&sock, name, &result.entries[0]);
 }
 
 test "integration: ipset add to a full set" {

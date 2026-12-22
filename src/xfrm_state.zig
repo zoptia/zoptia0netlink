@@ -148,7 +148,8 @@ pub const XfrmState = struct {
     aead: ?Algo = null,
     comp: ?Algo = null,
     encap: ?Encap = null,
-    // Extended (64-bit) sequence numbers; needs a replay window.
+    // Extended (64-bit) sequence numbers. Needs a replay window, except with
+    // sa_dir .out, where the kernel only takes a window of 0.
     esn: bool = false,
     dont_encap_dscp: bool = false,
     oseq_may_wrap: bool = false,
@@ -244,7 +245,8 @@ pub fn xfrmStateFlush(sock: *nl.NetlinkSocket, proto: xfrm.Proto) XfrmError!void
 }
 
 // xfrmStateAllocSpi makes the kernel reserve an SPI for the state described
-// by src, dst, proto, mode, reqid and, when set, mark and ifid, and returns
+// by src, dst, proto, mode, reqid and, when set, mark, ifid, sa_dir and
+// pcpu_num, and returns
 // the resulting state, which has no algorithms yet. Complete it with
 // `xfrmStateUpdate`.
 // Equivalent to: `ip xfrm state allocspi`
@@ -273,7 +275,12 @@ fn usersaInfo(state: *const XfrmState) BuildError!xfrm.XfrmUsersaInfo {
     // anyway.
     msg.replay_window = @intCast(@min(state.replay_window, std.math.maxInt(u8)));
     msg.flags = state.flags & ~xfrm.XFRM_STATE_ESN;
-    if (state.selector) |*sel| msg.sel = try xfrm.selectorToWire(sel);
+    if (state.selector) |*sel| {
+        msg.sel = try xfrm.selectorToWire(sel);
+        // The kernel completes an unspecified family with that of the state,
+        // or leaves it open under XFRM_STATE_AF_UNSPEC.
+        if (sel.family == 0 and sel.dst == null and sel.src == null) msg.sel.family = 0;
+    }
     return msg;
 }
 
@@ -317,7 +324,7 @@ pub fn buildStateRequest(req: *nl.NetlinkRequest, state: *const XfrmState) Build
 
     var msg = try usersaInfo(state);
     if (state.esn) {
-        if (state.replay_window == 0) return error.EsnWithoutReplayWindow;
+        if (state.replay_window == 0 and state.sa_dir != .out) return error.EsnWithoutReplayWindow;
         // The window of an ESN state travels in XFRMA_REPLAY_ESN_VAL.
         msg.flags |= xfrm.XFRM_STATE_ESN;
         msg.replay_window = 0;
@@ -419,6 +426,9 @@ pub fn buildAllocSpiRequest(req: *nl.NetlinkRequest, state: *const XfrmState, mi
     req.addData(std.mem.asBytes(&msg));
     addMarkAttr(req, state.mark);
     if (state.ifid != 0) xfrm.addAttr(req, xfrm.XFRMA_IF_ID, &nl.uint32Attr(state.ifid));
+    // An update of the reserved state must name the same direction and CPU.
+    if (state.sa_dir != .unspec) xfrm.addAttr(req, xfrm.XFRMA_SA_DIR, &nl.uint8Attr(@backingInt(state.sa_dir)));
+    if (state.pcpu_num) |cpu| xfrm.addAttr(req, xfrm.XFRMA_SA_PCPU, &nl.uint32Attr(cpu));
 }
 
 // Fill `req` with the xfrm_usersa_flush of an XFRM_MSG_FLUSHSA request.

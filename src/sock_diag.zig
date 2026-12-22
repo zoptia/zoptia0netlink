@@ -786,25 +786,33 @@ pub fn buildXDPDiagRequest(req: *nl.NetlinkRequest, r: *const XDPDiagRequest) vo
 
 // socketGet returns the socket with the given local and remote endpoints.
 // `protocol` is IPPROTO_TCP or IPPROTO_UDP. An unconnected socket has the
-// unspecified address and port 0 as its remote endpoint.
+// unspecified address and port 0 as its remote endpoint. IPv4 endpoints also
+// find an IPv6 socket that talks IPv4 through v4-mapped addresses.
 // Equivalent to: `ss -n src $local dst $remote`
 pub fn socketGet(sock: *nl.NetlinkSocket, protocol: u8, local: Endpoint, remote: Endpoint) SockDiagError!Socket {
     var r = endpointsRequest(protocol, local, remote);
     r.states = ALL_STATES;
-    var req = nl.NetlinkRequest.init(SOCK_DIAG_BY_FAMILY, nl.NLM_F_DUMP);
-    try buildInetDiagRequest(&req, &r);
-
     const allocator = std.heap.page_allocator;
-    const msgs = try req.executeAlloc(sock, allocator);
-    defer freeMsgs(allocator, msgs);
-
-    // The kernel selects by port only; the addresses are compared here.
     var found: ?Socket = null;
-    for (msgs) |data| {
-        const s = parseSocketMsg(data) orelse continue;
-        if (!socketHasEndpoints(&s, local, remote)) continue;
-        if (found != null) return error.MultipleMatches;
-        found = s;
+
+    // A dump reports the sockets of one address family. IPv4 endpoints can
+    // belong to an IPv6 socket too, IPv6 endpoints only to an IPv6 socket.
+    const families = [_]u8{ AF_INET, AF_INET6 };
+    for (families[if (r.family == AF_INET) 0 else 1..]) |family| {
+        r.family = family;
+        var req = nl.NetlinkRequest.init(SOCK_DIAG_BY_FAMILY, nl.NLM_F_DUMP);
+        try buildInetDiagRequest(&req, &r);
+
+        const msgs = try req.executeAlloc(sock, allocator);
+        defer freeMsgs(allocator, msgs);
+
+        // The kernel selects by port only; the addresses are compared here.
+        for (msgs) |data| {
+            const s = parseSocketMsg(data) orelse continue;
+            if (!socketHasEndpoints(&s, local, remote)) continue;
+            if (found != null) return error.MultipleMatches;
+            found = s;
+        }
     }
     return found orelse error.NotFound;
 }
@@ -821,16 +829,24 @@ pub fn socketHasEndpoints(s: *const Socket, local: Endpoint, remote: Endpoint) b
 // socketDestroy closes the socket with the given local and remote endpoints,
 // as if the connection had been aborted: pending and later calls on it fail
 // with ECONNABORTED and a TCP peer receives a reset. Needs CAP_NET_ADMIN and a
-// kernel built with CONFIG_INET_DIAG_DESTROY.
+// kernel built with CONFIG_INET_DIAG_DESTROY. Only a socket with exactly these
+// endpoints is closed: error.NotFound when there is none,
+// error.MultipleMatches when several share them.
 // Equivalent to: `ss -K src $local dst $remote`
 pub fn socketDestroy(sock: *nl.NetlinkSocket, protocol: u8, local: Endpoint, remote: Endpoint) SockDiagError!void {
-    const r = endpointsRequest(protocol, local, remote);
+    // The kernel looks the socket up like the receiver of a packet: without a
+    // connection between the endpoints it settles for the listener, or the
+    // unconnected UDP socket, on the local port. The cookie ties the request
+    // to the one socket meant, and a socket bound to a device is only found
+    // with its interface.
+    const target = try socketGet(sock, protocol, local, remote);
     var req = nl.NetlinkRequest.init(SOCK_DESTROY, nl.NLM_F_ACK);
-    try buildInetDiagRequest(&req, &r);
-
-    const allocator = std.heap.page_allocator;
-    const msgs = try req.executeAlloc(sock, allocator);
-    freeMsgs(allocator, msgs);
+    try buildInetDiagRequest(&req, &.{ .family = target.family, .protocol = protocol, .id = target.id });
+    req.executeDiscard(sock) catch |err| {
+        // The socket was closed since it was looked up.
+        if (err == error.NetlinkError and sock.last_errno == @backingInt(linux.E.NOENT)) return error.NotFound;
+        return err;
+    };
 }
 
 // socketDiagInet dumps the inet sockets selected by `r` with the attributes

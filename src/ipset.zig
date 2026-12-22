@@ -244,6 +244,8 @@ pub const IPSetEntry = struct {
     cidr: u8 = 0,
     // Seconds until the entry expires.
     timeout: ?u32 = null,
+    // Counters. Add: the initial values, which only a set created with
+    // counters accepts. Ignored by del and test.
     packets: ?u64 = null,
     bytes: ?u64 = null,
     // IP protocol number (e.g. 6 for TCP). Required together with `port` by
@@ -358,7 +360,10 @@ pub const IpsetCreateOptions = struct {
     // Port range of bitmap:port sets.
     port_from: u16 = 0,
     port_to: u16 = 0,
-    // 0 leaves the kernel default (65536).
+    // 0 leaves the kernel default (65536). The kernel divides the limit over
+    // the regions of the hash table and refuses an entry once both its region
+    // and the whole set are full, so a set whose table has grown large takes
+    // slightly more entries than this.
     max_elements: u32 = 0,
     // Initial hash size of hash types; 0 leaves the kernel default (1024).
     hash_size: u32 = 0,
@@ -573,6 +578,12 @@ fn putU32BE(req: *nl.NetlinkRequest, attr_type: u16, value: u32) error{RequestTo
     try putAttr(req, attr_type | nl.NLA_F_NET_BYTEORDER, &nl.uint32AttrBE(value));
 }
 
+fn putU64BE(req: *nl.NetlinkRequest, attr_type: u16, value: u64) error{RequestTooLarge}!void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, value, .big);
+    try putAttr(req, attr_type | nl.NLA_F_NET_BYTEORDER, &buf);
+}
+
 // An address travels as a nested attribute holding one IPv4 or IPv6 child.
 fn putAddress(req: *nl.NetlinkRequest, attr_type: u16, addr: nl.Address) error{RequestTooLarge}!void {
     const nest = try nestBegin(req, attr_type);
@@ -593,9 +604,9 @@ fn createOptionFlags(options: IpsetCreateOptions) u32 {
 }
 
 // The lowest revision of a set type that supports the given
-// IPSET_FLAG_WITH_* features. The kernel rejects a feature requested with an
-// older revision, and the revision numbers differ per type, so only the
-// types listed here are known; every other type gets revision 0.
+// IPSET_FLAG_WITH_* features. The revision numbers differ per type and only
+// the types listed here are known; every other type gets revision 0, with
+// which the kernel accepts these features too.
 pub fn ipsetDefaultRevision(type_name: []const u8, feature_flags: u32) u8 {
     const eql = std.mem.eql;
     if (eql(u8, type_name, "hash:ip,port") or eql(u8, type_name, "hash:ip,port,ip")) {
@@ -696,6 +707,11 @@ pub fn buildIpsetEntryRequest(req: *nl.NetlinkRequest, cmd: u8, name: []const u8
         try putName(req, IPSET_ATTR_IFACE, entry.getIface(), IPSET_IFNAMSIZ);
     }
     if (entry.mark) |mark| try putU32BE(req, IPSET_ATTR_MARK, mark);
+    // A test request that carries counters would add them to the entry's.
+    if (cmd == IPSET_CMD_ADD) {
+        if (entry.packets) |packets| try putU64BE(req, IPSET_ATTR_PACKETS, packets);
+        if (entry.bytes) |bytes| try putU64BE(req, IPSET_ATTR_BYTES, bytes);
+    }
     if (cmd != IPSET_CMD_TEST) try putU32BE(req, IPSET_ATTR_LINENO, 0);
 
     try nestEnd(req, data);

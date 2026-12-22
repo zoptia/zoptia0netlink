@@ -149,6 +149,12 @@ fn policyAttrs(req: *const nl.NetlinkRequest) []const u8 {
 // Wire structures and constants
 // =============================================================================
 
+// x86 aligns the 64-bit fields to 4 bytes, which shortens the structures that
+// hold them and end in padding elsewhere.
+const compact = @alignOf(extern struct { v: u64 }) == 4;
+const state_hdr_len = if (compact) 220 else 224;
+const policy_hdr_len = if (compact) 164 else 168;
+
 test "xfrm structures have the kernel's sizes" {
     try testing.expectEqual(24, @sizeOf(xfrm.XfrmId));
     try testing.expectEqual(56, @sizeOf(xfrm.XfrmSelector));
@@ -156,9 +162,9 @@ test "xfrm structures have the kernel's sizes" {
     try testing.expectEqual(32, @sizeOf(xfrm.XfrmLifetimeCur));
     try testing.expectEqual(12, @sizeOf(xfrm.XfrmStats));
     try testing.expectEqual(8, @sizeOf(xfrm.XfrmMark));
-    try testing.expectEqual(224, @sizeOf(xfrm.XfrmUsersaInfo));
+    try testing.expectEqual(if (compact) @as(usize, 220) else 224, @sizeOf(xfrm.XfrmUsersaInfo));
     try testing.expectEqual(24, @sizeOf(xfrm.XfrmUsersaId));
-    try testing.expectEqual(232, @sizeOf(xfrm.XfrmUserSpiInfo));
+    try testing.expectEqual(if (compact) @as(usize, 228) else 232, @sizeOf(xfrm.XfrmUserSpiInfo));
     try testing.expectEqual(1, @sizeOf(xfrm.XfrmUsersaFlush));
     try testing.expectEqual(68, @sizeOf(xfrm.XfrmAlgoHdr));
     try testing.expectEqual(72, @sizeOf(xfrm.XfrmAlgoAuthHdr));
@@ -167,13 +173,13 @@ test "xfrm structures have the kernel's sizes" {
     try testing.expectEqual(12, @sizeOf(xfrm.XfrmReplayState));
     try testing.expectEqual(24, @sizeOf(xfrm.XfrmReplayStateEsn));
     try testing.expectEqual(8, @sizeOf(xfrm.XfrmUserOffload));
-    try testing.expectEqual(168, @sizeOf(xfrm.XfrmUserpolicyInfo));
+    try testing.expectEqual(if (compact) @as(usize, 164) else 168, @sizeOf(xfrm.XfrmUserpolicyInfo));
     try testing.expectEqual(64, @sizeOf(xfrm.XfrmUserpolicyId));
     try testing.expectEqual(64, @sizeOf(xfrm.XfrmUserTmpl));
     try testing.expectEqual(3, @sizeOf(xfrm.XfrmUserpolicyDefault));
-    try testing.expectEqual(232, @sizeOf(xfrm.XfrmUserExpire));
-    try testing.expectEqual(176, @sizeOf(xfrm.XfrmUserPolexpire));
-    try testing.expectEqual(280, @sizeOf(xfrm.XfrmUserAcquire));
+    try testing.expectEqual(if (compact) @as(usize, 224) else 232, @sizeOf(xfrm.XfrmUserExpire));
+    try testing.expectEqual(if (compact) @as(usize, 168) else 176, @sizeOf(xfrm.XfrmUserPolexpire));
+    try testing.expectEqual(if (compact) @as(usize, 276) else 280, @sizeOf(xfrm.XfrmUserAcquire));
 }
 
 test "xfrm structures have the kernel's field offsets" {
@@ -208,8 +214,8 @@ test "xfrm structures have the kernel's field offsets" {
     try testing.expectEqual(20, @offsetOf(xfrm.XfrmUsersaId, "family"));
     try testing.expectEqual(22, @offsetOf(xfrm.XfrmUsersaId, "proto"));
 
-    try testing.expectEqual(224, @offsetOf(xfrm.XfrmUserSpiInfo, "min"));
-    try testing.expectEqual(228, @offsetOf(xfrm.XfrmUserSpiInfo, "max"));
+    try testing.expectEqual(if (compact) @as(usize, 220) else 224, @offsetOf(xfrm.XfrmUserSpiInfo, "min"));
+    try testing.expectEqual(if (compact) @as(usize, 224) else 228, @offsetOf(xfrm.XfrmUserSpiInfo, "max"));
 
     try testing.expectEqual(64, @offsetOf(xfrm.XfrmAlgoHdr, "alg_key_len"));
     try testing.expectEqual(68, @offsetOf(xfrm.XfrmAlgoAuthHdr, "alg_trunc_len"));
@@ -247,14 +253,14 @@ test "xfrm structures have the kernel's field offsets" {
     try testing.expectEqual(1, @offsetOf(xfrm.XfrmUserpolicyDefault, "fwd"));
     try testing.expectEqual(2, @offsetOf(xfrm.XfrmUserpolicyDefault, "out"));
 
-    try testing.expectEqual(224, @offsetOf(xfrm.XfrmUserExpire, "hard"));
-    try testing.expectEqual(168, @offsetOf(xfrm.XfrmUserPolexpire, "hard"));
+    try testing.expectEqual(if (compact) @as(usize, 220) else 224, @offsetOf(xfrm.XfrmUserExpire, "hard"));
+    try testing.expectEqual(if (compact) @as(usize, 164) else 168, @offsetOf(xfrm.XfrmUserPolexpire, "hard"));
 
     try testing.expectEqual(24, @offsetOf(xfrm.XfrmUserAcquire, "saddr"));
     try testing.expectEqual(40, @offsetOf(xfrm.XfrmUserAcquire, "sel"));
     try testing.expectEqual(96, @offsetOf(xfrm.XfrmUserAcquire, "policy"));
-    try testing.expectEqual(264, @offsetOf(xfrm.XfrmUserAcquire, "aalgos"));
-    try testing.expectEqual(276, @offsetOf(xfrm.XfrmUserAcquire, "seq"));
+    try testing.expectEqual(if (compact) @as(usize, 260) else 264, @offsetOf(xfrm.XfrmUserAcquire, "aalgos"));
+    try testing.expectEqual(if (compact) @as(usize, 272) else 276, @offsetOf(xfrm.XfrmUserAcquire, "seq"));
 }
 
 test "xfrm constants match the kernel headers" {
@@ -393,6 +399,15 @@ test "selector family and wildcards" {
     const explicit = try xfrm.selectorToWire(&.{ .family = nl.FAMILY_V6 });
     try testing.expectEqual(@as(u16, nl.FAMILY_V6), explicit.family);
 
+    // The prefix length of a v4-mapped network counts from the IPv6 start.
+    const mapped = try xfrm.selectorToWire(&.{
+        .src = net("::ffff:192.0.2.0/120"),
+        .dst = types.newIPNet(v4(192, 0, 2, 1).toV4Mapped()),
+    });
+    try testing.expectEqual(@as(u16, nl.FAMILY_V4), mapped.family);
+    try testing.expectEqual(@as(u8, 24), mapped.prefixlen_s);
+    try testing.expectEqual(@as(u8, 32), mapped.prefixlen_d);
+
     try testing.expectError(error.FamilyMismatch, xfrm.selectorToWire(&.{
         .src = net("192.0.2.0/24"),
         .dst = net("2001:db8::/32"),
@@ -480,7 +495,7 @@ test "state add request is encoded byte for byte" {
     try testing.expectEqual(xfrm.XFRM_MSG_NEWSA, req.hdr.type_);
     try testing.expectEqual(nl.NLM_F_REQUEST | nl.NLM_F_CREATE | nl.NLM_F_EXCL | nl.NLM_F_ACK, req.hdr.flags);
 
-    var want: [224 + 108 + 104 + 12]u8 = @splat(0);
+    var want: [state_hdr_len + 108 + 104 + 12]u8 = @splat(0);
     // xfrm_usersa_info: no selector, then the id.
     @memcpy(want[56..60], &[_]u8{ 192, 0, 2, 2 });
     @memcpy(want[72..76], &[_]u8{ 0x7a, 0x5c, 0x00, 0x01 });
@@ -492,7 +507,7 @@ test "state add request is encoded byte for byte" {
     want[214] = 1;
 
     // XFRMA_ALG_AUTH_TRUNC: name, key bits, truncation bits, key.
-    var off: usize = 224;
+    var off: usize = state_hdr_len;
     @memcpy(want[off..][0..4], &(nl.uint16Attr(108) ++ nl.uint16Attr(20)));
     @memcpy(want[off + 4 ..][0..12], "hmac(sha256)");
     @memcpy(want[off + 68 ..][0..4], &nl.uint32Attr(256));
@@ -689,6 +704,15 @@ test "state ESN" {
         }, nl.bytesAsValue(xfrm.XfrmReplayStateEsn, esn));
     }
 
+    // An output state has no replay window.
+    state.sa_dir = .out;
+    state.replay_window = 0;
+    req = try buildNewSa(&state);
+    try testing.expectEqual(
+        xfrm.XfrmReplayStateEsn{},
+        nl.bytesAsValue(xfrm.XfrmReplayStateEsn, findAttr(stateAttrs(&req), xfrm.XFRMA_REPLAY_ESN_VAL).?),
+    );
+
     // Without ESN the attribute is absent.
     state.esn = false;
     req = try buildNewSa(&state);
@@ -795,7 +819,8 @@ test "allocspi request" {
     var req = nl.NetlinkRequest.init(xfrm.XFRM_MSG_ALLOCSPI, 0);
     try xfrm.buildAllocSpiRequest(&req, &state, xfrm.default_spi_min, xfrm.default_spi_max);
 
-    try testing.expectEqual(@as(u32, 232 + 12 + 8), req.data_len);
+    const fixed = @sizeOf(xfrm.XfrmUserSpiInfo);
+    try testing.expectEqual(@as(u32, fixed + 12 + 8), req.data_len);
     const data = payload(&req);
     const info = nl.bytesAsValue(xfrm.XfrmUsersaInfo, data);
     try testing.expectEqual(@as(u32, 0), info.id.spi);
@@ -804,14 +829,22 @@ test "allocspi request" {
     try testing.expectEqual(@as(u32, 77), info.reqid);
     try testing.expectEqualSlices(u8, &.{ 192, 0, 2, 1 }, info.saddr[0..4]);
     // The range follows the state.
-    try testing.expectEqualSlices(u8, &(nl.uint32Attr(0x100) ++ nl.uint32Attr(0xffffffff)), data[224..232]);
-    try testing.expectEqualSlices(u8, &(nl.uint32Attr(0x12340000) ++ nl.uint32Attr(0xffff0000)), findAttr(data[232..], xfrm.XFRMA_MARK).?);
-    try testing.expectEqualSlices(u8, &nl.uint32Attr(4), findAttr(data[232..], xfrm.XFRMA_IF_ID).?);
+    try testing.expectEqualSlices(u8, &(nl.uint32Attr(0x100) ++ nl.uint32Attr(0xffffffff)), data[fixed - 8 .. fixed]);
+    try testing.expectEqualSlices(u8, &(nl.uint32Attr(0x12340000) ++ nl.uint32Attr(0xffff0000)), findAttr(data[fixed..], xfrm.XFRMA_MARK).?);
+    try testing.expectEqualSlices(u8, &nl.uint32Attr(4), findAttr(data[fixed..], xfrm.XFRMA_IF_ID).?);
+
+    // The direction and CPU are part of the reservation.
+    state.sa_dir = .out;
+    state.pcpu_num = 3;
+    var bound = nl.NetlinkRequest.init(xfrm.XFRM_MSG_ALLOCSPI, 0);
+    try xfrm.buildAllocSpiRequest(&bound, &state, xfrm.default_spi_min, xfrm.default_spi_max);
+    try testing.expectEqualSlices(u8, &.{2}, findAttr(payload(&bound)[fixed..], xfrm.XFRMA_SA_DIR).?);
+    try testing.expectEqualSlices(u8, &nl.uint32Attr(3), findAttr(payload(&bound)[fixed..], xfrm.XFRMA_SA_PCPU).?);
 
     var ranged = nl.NetlinkRequest.init(xfrm.XFRM_MSG_ALLOCSPI, 0);
     try xfrm.buildAllocSpiRequest(&ranged, &.{ .dst = v4(192, 0, 2, 2), .proto = .esp }, 0x1000, 0x1fff);
-    try testing.expectEqual(@as(u32, 232), ranged.data_len);
-    try testing.expectEqualSlices(u8, &(nl.uint32Attr(0x1000) ++ nl.uint32Attr(0x1fff)), payload(&ranged)[224..232]);
+    try testing.expectEqual(@as(u32, fixed), ranged.data_len);
+    try testing.expectEqualSlices(u8, &(nl.uint32Attr(0x1000) ++ nl.uint32Attr(0x1fff)), payload(&ranged)[fixed - 8 .. fixed]);
 }
 
 test "state flush request" {
@@ -1020,7 +1053,7 @@ test "parseStateMsg rejects a truncated header" {
     const info = xfrm.XfrmUsersaInfo{ .family = nl.FAMILY_V4 };
     const bytes = std.mem.asBytes(&info);
     try testing.expect(xfrm.parseStateMsg(bytes[0..0]) == null);
-    try testing.expect(xfrm.parseStateMsg(bytes[0..223]) == null);
+    try testing.expect(xfrm.parseStateMsg(bytes[0 .. bytes.len - 1]) == null);
     try testing.expect(xfrm.parseStateMsg(bytes) != null);
     try testing.expect(xfrm.parseStateParts(bytes[0..100], &.{}) == null);
 }
@@ -1180,7 +1213,7 @@ test "policy add request is encoded byte for byte" {
     var req = try buildNewPolicy(&policy);
     try testing.expectEqual(xfrm.XFRM_MSG_NEWPOLICY, req.hdr.type_);
 
-    var want: [168 + 68 + 12]u8 = @splat(0);
+    var want: [policy_hdr_len + 68 + 12]u8 = @splat(0);
     // Selector.
     @memcpy(want[0..4], &[_]u8{ 198, 51, 100, 2 });
     @memcpy(want[16..20], &[_]u8{ 198, 51, 100, 1 });
@@ -1194,7 +1227,7 @@ test "policy add request is encoded byte for byte" {
     @memcpy(want[152..156], &nl.uint32Attr(10));
     want[160] = 1; // dir out
     // XFRMA_TMPL with one xfrm_user_tmpl.
-    var off: usize = 168;
+    var off: usize = policy_hdr_len;
     @memcpy(want[off..][0..4], &(nl.uint16Attr(68) ++ nl.uint16Attr(5)));
     off += 4;
     @memcpy(want[off..][0..4], &[_]u8{ 192, 0, 2, 2 });
@@ -1241,7 +1274,7 @@ test "policy header fields and optional attributes" {
 
     policy.ifid = 0;
     req = try buildNewPolicy(&policy);
-    try testing.expectEqual(@as(u32, 168), req.data_len);
+    try testing.expectEqual(@as(u32, policy_hdr_len), req.data_len);
 }
 
 test "policy templates" {
@@ -1413,7 +1446,7 @@ test "parsePolicyMsg handles truncated and malformed input" {
     const info = xfrm.XfrmUserpolicyInfo{ .sel = .{ .family = nl.FAMILY_V4 } };
     const bytes = std.mem.asBytes(&info);
     try testing.expect(xfrm.parsePolicyMsg(bytes[0..0]) == null);
-    try testing.expect(xfrm.parsePolicyMsg(bytes[0..167]) == null);
+    try testing.expect(xfrm.parsePolicyMsg(bytes[0 .. bytes.len - 1]) == null);
     try testing.expect(xfrm.parsePolicyMsg(bytes) != null);
     try testing.expect(xfrm.parsePolicyParts(bytes[0..64], &.{}) == null);
 
@@ -1650,16 +1683,16 @@ test "parseXfrmEvent decodes an acquire" {
 test "parseXfrmEvent rejects short and unknown messages" {
     const zeros: [300]u8 = @splat(0);
     const cases = [_]struct { type_: u16, min: usize }{
-        .{ .type_ = xfrm.XFRM_MSG_NEWSA, .min = 224 },
-        .{ .type_ = xfrm.XFRM_MSG_UPDSA, .min = 224 },
+        .{ .type_ = xfrm.XFRM_MSG_NEWSA, .min = state_hdr_len },
+        .{ .type_ = xfrm.XFRM_MSG_UPDSA, .min = state_hdr_len },
         .{ .type_ = xfrm.XFRM_MSG_DELSA, .min = 24 },
         .{ .type_ = xfrm.XFRM_MSG_FLUSHSA, .min = 1 },
-        .{ .type_ = xfrm.XFRM_MSG_NEWPOLICY, .min = 168 },
-        .{ .type_ = xfrm.XFRM_MSG_UPDPOLICY, .min = 168 },
+        .{ .type_ = xfrm.XFRM_MSG_NEWPOLICY, .min = policy_hdr_len },
+        .{ .type_ = xfrm.XFRM_MSG_UPDPOLICY, .min = policy_hdr_len },
         .{ .type_ = xfrm.XFRM_MSG_DELPOLICY, .min = 64 },
-        .{ .type_ = xfrm.XFRM_MSG_EXPIRE, .min = 232 },
-        .{ .type_ = xfrm.XFRM_MSG_POLEXPIRE, .min = 176 },
-        .{ .type_ = xfrm.XFRM_MSG_ACQUIRE, .min = 280 },
+        .{ .type_ = xfrm.XFRM_MSG_EXPIRE, .min = @sizeOf(xfrm.XfrmUserExpire) },
+        .{ .type_ = xfrm.XFRM_MSG_POLEXPIRE, .min = @sizeOf(xfrm.XfrmUserPolexpire) },
+        .{ .type_ = xfrm.XFRM_MSG_ACQUIRE, .min = @sizeOf(xfrm.XfrmUserAcquire) },
     };
     for (cases) |case| {
         try testing.expect(xfrm.parseXfrmEvent(case.type_, zeros[0 .. case.min - 1]) == null);
@@ -1681,7 +1714,7 @@ test "parseXfrmEvent rejects short and unknown messages" {
 test "a datagram of notifications is walked message by message" {
     const info = xfrm.XfrmUsersaInfo{ .id = .{ .spi = std.mem.nativeToBig(u32, 77), .proto = 50 }, .family = nl.FAMILY_V4 };
     var datagram = Msg{};
-    datagram.add(std.mem.asBytes(&nl.NlMsgHdr{ .len = 16 + 224, .type_ = xfrm.XFRM_MSG_NEWSA, .flags = 0, .seq = 1, .pid = 0 }));
+    datagram.add(std.mem.asBytes(&nl.NlMsgHdr{ .len = 16 + state_hdr_len, .type_ = xfrm.XFRM_MSG_NEWSA, .flags = 0, .seq = 1, .pid = 0 }));
     datagram.add(std.mem.asBytes(&info));
     datagram.add(std.mem.asBytes(&nl.NlMsgHdr{ .len = 16 + 1, .type_ = xfrm.XFRM_MSG_FLUSHSA, .flags = 0, .seq = 2, .pid = 0 }));
     datagram.add(&.{50});
@@ -2121,6 +2154,83 @@ test "integration: state with output mark" {
     got = try xfrm.xfrmStateGet(sock, &state);
     try expectState(&state, &got);
     try testing.expectEqual(xfrm.Mark{ .value = 0xa, .mask = 0xf }, got.output_mark.?);
+}
+
+test "integration: output state with ESN" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var env = try Env.open();
+    defer env.close();
+    const sock = &env.sock;
+
+    var state = baseState();
+    state.sa_dir = .out;
+    state.esn = true;
+    addState(sock, &state) catch |err| {
+        // Kernels before 6.10 ignore the direction and want a window.
+        if (err == error.NetlinkError and std.mem.indexOf(u8, sock.lastExtAck(), "must be > 0") != null) return error.SkipZigTest;
+        return err;
+    };
+    defer xfrm.xfrmStateDel(sock, &state) catch {};
+
+    const got = try xfrm.xfrmStateGet(sock, &state);
+    try expectState(&state, &got);
+    try testing.expect(got.esn);
+    try testing.expectEqual(@as(u32, 0), got.replay_window);
+    // The state as listed can be sent back.
+    try xfrm.xfrmStateUpdate(sock, &got);
+}
+
+test "integration: selector without a family takes that of the state" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var env = try Env.open();
+    defer env.close();
+    const sock = &env.sock;
+
+    var state = baseState();
+    state.src = ip("2001:db8:dead::1");
+    state.dst = ip("2001:db8:beef::1");
+    state.selector = .{ .proto = 6 };
+    try addState(sock, &state);
+    defer xfrm.xfrmStateDel(sock, &state) catch {};
+    var got = try xfrm.xfrmStateGet(sock, &state);
+    try testing.expectEqual(nl.FAMILY_V6, got.selector.?.family);
+    try testing.expectEqual(@as(u8, 6), got.selector.?.proto);
+    try xfrm.xfrmStateDel(sock, &state);
+
+    // A selector the kernel reports without a family is added back as such.
+    state.selector = null;
+    state.flags = xfrm.XFRM_STATE_AF_UNSPEC;
+    try xfrm.xfrmStateAdd(sock, &state);
+    got = try xfrm.xfrmStateGet(sock, &state);
+    try testing.expectEqual(@as(u8, 0), got.selector.?.family);
+    try xfrm.xfrmStateDel(sock, &got);
+    try xfrm.xfrmStateAdd(sock, &got);
+    got = try xfrm.xfrmStateGet(sock, &state);
+    try testing.expectEqual(@as(u8, 0), got.selector.?.family);
+}
+
+test "integration: allocspi with a direction and CPU" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var env = try Env.open();
+    defer env.close();
+    const sock = &env.sock;
+
+    var state = baseState();
+    state.spi = 0;
+    state.sa_dir = .in;
+    state.pcpu_num = 1;
+    const reserved = xfrm.xfrmStateAllocSpi(sock, &state) catch |err| return unsupported(err);
+    defer xfrm.xfrmStateDel(sock, &reserved) catch {};
+    // Kernels before 6.10 ignore the direction, those before 6.13 the CPU.
+    if (reserved.sa_dir == .unspec or reserved.pcpu_num == null) return error.SkipZigTest;
+    try testing.expectEqual(xfrm.SaDir.in, reserved.sa_dir);
+    try testing.expectEqual(@as(?u32, 1), reserved.pcpu_num);
+
+    // The reserved state is completed by an update that names both.
+    state.spi = reserved.spi;
+    try xfrm.xfrmStateUpdate(sock, &state);
+    const got = try xfrm.xfrmStateGet(sock, &state);
+    try expectState(&state, &got);
 }
 
 test "integration: state with ESN, extra flags and selector" {

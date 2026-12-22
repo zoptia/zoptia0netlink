@@ -923,6 +923,56 @@ test "parse SCTP and DCCP protocol details" {
     try testing.expect(ct.parseFlowMsg(b.bytes()).?.proto_info == null);
 }
 
+// The mask, class and flags of an expectation have the attribute numbers of a
+// flow's status, counters and mark.
+test "parse a message of the expect table" {
+    const master = kernelTcpFlow(nl.FAMILY_V4, 40000);
+    var expected = kernelTcpFlow(nl.FAMILY_V4, 0);
+    expected.forward.dst_port = 50000;
+
+    // Two flow requests provide the tuples, encoded as the kernel does.
+    var master_req = nl.NetlinkRequest.init(0, 0);
+    try ct.buildFlowRequest(&master_req, nl.FAMILY_V4, &master);
+    var expected_req = nl.NetlinkRequest.init(0, 0);
+    try ct.buildFlowRequest(&expected_req, nl.FAMILY_V4, &expected);
+    const master_tuple = rawTuple(&master_req);
+    const expected_tuple = rawTuple(&expected_req);
+
+    var msg = nl.NetlinkRequest.init(0, 0);
+    msg.addData(&.{ nl.FAMILY_V4, 0, 0, 0 });
+    for ([_]struct { u16, []const u8 }{
+        .{ ct.CTA_EXPECT_MASTER | nl.NLA_F_NESTED, master_tuple },
+        .{ ct.CTA_EXPECT_TUPLE | nl.NLA_F_NESTED, expected_tuple },
+        .{ ct.CTA_EXPECT_MASK | nl.NLA_F_NESTED, expected_tuple },
+        .{ ct.CTA_EXPECT_TIMEOUT, &nl.uint32AttrBE(300) },
+        .{ ct.CTA_EXPECT_ZONE, &(nl.uint16AttrBE(7) ++ [_]u8{ 0, 0 }) },
+        .{ ct.CTA_EXPECT_FLAGS, &nl.uint32AttrBE(1) },
+        .{ ct.CTA_EXPECT_CLASS, &nl.uint32AttrBE(2) },
+    }) |a| {
+        msg.addData(&(nl.uint16Attr(@intCast(4 + a[1].len)) ++ nl.uint16Attr(a[0])));
+        msg.addData(a[1]);
+    }
+
+    const flow = ct.parseExpectMsg(msg.data_buf[0..msg.data_len]).?;
+    try testing.expectEqual(ct.ConntrackFlow{
+        .family = nl.FAMILY_V4,
+        .forward = master.forward,
+        .reverse = expected.forward,
+        .timeout = 300,
+        .zone = 7,
+    }, flow);
+    try testing.expect(ct.parseExpectMsg(&.{ 2, 0, 0 }) == null);
+}
+
+// The payload of the CTA_TUPLE_ORIG attribute of a flow request.
+fn rawTuple(req: *const nl.NetlinkRequest) []const u8 {
+    var iter = nl.parseAttrs(req.data_buf[4..req.data_len]);
+    while (iter.next()) |attr| {
+        if (attr.type_ == ct.CTA_TUPLE_ORIG) return attr.data;
+    }
+    unreachable;
+}
+
 test "parse short labels are zero-padded" {
     var b = MsgBuilder.init(nl.FAMILY_V4);
     b.attr(ct.CTA_LABELS, &.{ 1, 2, 3, 4 });
@@ -1156,6 +1206,10 @@ fn expectMatches(v4: usize, v6: usize, filter: ct.ConntrackFilter) !void {
 
 test "filter: empty filter matches nothing" {
     try expectMatches(0, 0, .{});
+    // An empty label list is no criterion either.
+    try expectMatches(0, 0, .{ .match_labels = &.{} });
+    try expectMatches(0, 0, .{ .unmatch_labels = &.{} });
+    try expectMatches(1, 0, .{ .match_labels = &.{}, .protocol = 6 });
 }
 
 test "filter: add methods reject duplicates and invalid types" {
@@ -1494,6 +1548,11 @@ fn createUpdateDelete(family: u8) !void {
     // Listing the other family does not return it.
     const other: u8 = if (family == nl.FAMILY_V4) nl.FAMILY_V6 else nl.FAMILY_V4;
     try testing.expect((try findFlow(&sock, other, &filter)) == null);
+
+    // Creating the flow again updates it.
+    flow.mark = 11;
+    try ct.conntrackCreate(&sock, .conntrack, family, &flow);
+    try expectKernelFlow(flow, (try findFlow(&sock, family, &filter)) orelse return error.FlowNotFound);
 
     flow.status |= ct.IPS_ASSURED | ct.IPS_SEEN_REPLY;
     flow.mark = 10;

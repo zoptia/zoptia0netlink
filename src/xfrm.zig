@@ -180,6 +180,13 @@ pub const XfrmMark = extern struct {
     m: u32 = 0,
 };
 
+// The padding that ends a structure holding `used` bytes and a u64, whose
+// alignment is 8 on most targets but 4 on x86. It is an explicit field where
+// it exists so that no uninitialised byte is sent.
+fn tailPad(comptime used: usize) usize {
+    return std.mem.alignForward(usize, used, @alignOf(XfrmLifetimeCfg)) - used;
+}
+
 // struct xfrm_usersa_info: fixed header of XFRM_MSG_NEWSA / XFRM_MSG_UPDSA.
 pub const XfrmUsersaInfo = extern struct {
     sel: XfrmSelector = .{},
@@ -194,7 +201,7 @@ pub const XfrmUsersaInfo = extern struct {
     mode: u8 = 0,
     replay_window: u8 = 0,
     flags: u8 = 0,
-    pad: [7]u8 = @splat(0),
+    pad: [tailPad(217)]u8 = @splat(0),
 };
 
 // struct xfrm_usersa_id: fixed header of XFRM_MSG_GETSA / XFRM_MSG_DELSA.
@@ -286,7 +293,7 @@ pub const XfrmUserpolicyInfo = extern struct {
     action: u8 = 0,
     flags: u8 = 0,
     share: u8 = 0,
-    pad: [4]u8 = @splat(0),
+    pad: [tailPad(164)]u8 = @splat(0),
 };
 
 // struct xfrm_userpolicy_id: fixed header of XFRM_MSG_GETPOLICY /
@@ -326,14 +333,14 @@ pub const XfrmUserpolicyDefault = extern struct {
 pub const XfrmUserExpire = extern struct {
     state: XfrmUsersaInfo = .{},
     hard: u8 = 0,
-    pad: [7]u8 = @splat(0),
+    pad: [tailPad(@sizeOf(XfrmUsersaInfo) + 1)]u8 = @splat(0),
 };
 
 // struct xfrm_user_polexpire: fixed header of XFRM_MSG_POLEXPIRE.
 pub const XfrmUserPolexpire = extern struct {
     pol: XfrmUserpolicyInfo = .{},
     hard: u8 = 0,
-    pad: [7]u8 = @splat(0),
+    pad: [tailPad(@sizeOf(XfrmUserpolicyInfo) + 1)]u8 = @splat(0),
 };
 
 // struct xfrm_user_acquire: fixed header of XFRM_MSG_ACQUIRE.
@@ -382,7 +389,7 @@ pub const BuildError = error{
     // A state needs a non-zero SPI to be added or updated: the kernel would
     // accept it, but it could never be deleted again.
     MissingSpi,
-    // ESN needs a replay window.
+    // ESN needs a replay window, except on a state with sa_dir .out.
     EsnWithoutReplayWindow,
 };
 
@@ -462,8 +469,8 @@ pub const Mark = struct {
 
 // Traffic selector of a policy or a state.
 pub const Selector = struct {
-    // Address family; derived from dst, then src, when 0, and IPv4 when
-    // neither is set.
+    // Address family; derived from dst, then src, when 0. When neither is set
+    // it is IPv4 in a policy and the family of the state in a state.
     family: u8 = 0,
     // null matches every address. A selector reported by the kernel always
     // carries both networks; "every address" is then a prefix length of 0.
@@ -519,6 +526,13 @@ pub fn commonFamily(explicit: u8, addrs: []const ?nl.Address, fallback: u8) Buil
     return if (family != 0) family else fallback;
 }
 
+// The prefix length of a network whose address is sent by `addressToWire`.
+// 96 to 128 on a v4-mapped address counts from the start of the IPv6 form.
+fn prefixToWire(net: types.IPNet) u8 {
+    if (net.ip.isV4Mapped() and net.prefix_len >= 96) return net.prefix_len - 96;
+    return net.prefix_len;
+}
+
 pub fn selectorToWire(sel: *const Selector) BuildError!XfrmSelector {
     var raw = XfrmSelector{};
     raw.family = try commonFamily(
@@ -528,11 +542,11 @@ pub fn selectorToWire(sel: *const Selector) BuildError!XfrmSelector {
     );
     if (sel.dst) |dst| {
         raw.daddr = addressToWire(dst.ip);
-        raw.prefixlen_d = dst.prefix_len;
+        raw.prefixlen_d = prefixToWire(dst);
     }
     if (sel.src) |src| {
         raw.saddr = addressToWire(src.ip);
-        raw.prefixlen_s = src.prefix_len;
+        raw.prefixlen_s = prefixToWire(src);
     }
     raw.proto = sel.proto;
     raw.dport = std.mem.nativeToBig(u16, sel.dst_port);
