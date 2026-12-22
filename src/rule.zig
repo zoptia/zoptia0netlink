@@ -49,6 +49,8 @@ pub const RuleError = error{
     OutOfMemory,
     SocketError,
     DumpInterrupted,
+    // The request does not fit the request buffer and was not sent.
+    RequestTooLarge,
     Unexpected,
     // Source and destination are not of the same address family.
     FamilyMismatch,
@@ -270,9 +272,7 @@ pub fn ruleListFiltered(
 }
 
 fn execute(sock: *nl.NetlinkSocket, req: *nl.NetlinkRequest) RuleError!void {
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // A missing prefix and a zero-length prefix both mean "all": the kernel

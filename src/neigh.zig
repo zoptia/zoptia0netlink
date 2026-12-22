@@ -44,6 +44,8 @@ pub const NeighError = error{
     OutOfMemory,
     SocketError,
     DumpInterrupted,
+    // The request does not fit the request buffer and was not sent.
+    RequestTooLarge,
     Unexpected,
 };
 
@@ -75,9 +77,7 @@ pub fn neighDel(sock: *nl.NetlinkSocket, neigh: *const types.Neigh) NeighError!v
 fn neighModify(sock: *nl.NetlinkSocket, neigh: *const types.Neigh, msg_type: u16, flags: u16) NeighError!void {
     var req = nl.NetlinkRequest.init(msg_type, flags);
     buildNeighRequest(&req, neigh);
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 fn addAttr(req: *nl.NetlinkRequest, attr_type: u16, data: []const u8) void {

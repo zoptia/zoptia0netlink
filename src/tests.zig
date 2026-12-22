@@ -3,6 +3,7 @@ const testing = std.testing;
 
 // Tests of the modules that keep their own test file.
 test {
+    _ = @import("tests_fuzz.zig");
     _ = @import("tests_rule.zig");
     _ = @import("tests_subscribe.zig");
     _ = @import("tests_link_types.zig");
@@ -149,6 +150,70 @@ test "IPNet contains clamps a prefix longer than the address" {
     const net = types.IPNet{ .ip = .{ .v4 = .{ 10, 0, 0, 1 } }, .prefix_len = 64 };
     try testing.expect(net.contains(.{ .v4 = .{ 10, 0, 0, 1 } }));
     try testing.expect(!net.contains(.{ .v4 = .{ 10, 0, 0, 2 } }));
+}
+
+test "a route with a user-defined scope is decoded" {
+    const rtm = nl.RtMsg{ .family = nl.FAMILY_V4, .scope = 100, .table = nl.RT_TABLE_MAIN };
+    const parsed = netlink.route.parseRouteMsg(std.mem.asBytes(&rtm));
+    try testing.expectEqual(@as(u8, 100), @backingInt(parsed.scope));
+}
+
+test "parseIP rejects malformed addresses" {
+    const bad = [_][]const u8{
+        "",          "12345::", "::12345",       "fffff:0:0:0:0:0:0:1", ":1:2:3:4:5:6:7:8",      "1:2:3:4:5:6:7:8:",
+        ":::",       "1::2::3", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9",   "1:2:3:4:5:6:7::8",      "::1%eth0",
+        ":",         "::1.2.3", "1.2.3.4::",     "::1.2.3.4:5",         "1:2:3:4:5:6:7:1.2.3.4", "1.2.3",
+        "1.2.3.4.5", "1..2.3",  "01.2.3.4",      "256.1.1.1",           "+1.2.3.4",
+    };
+    for (bad) |s| try testing.expectError(error.InvalidIP, types.parseIP(s));
+    for ([_][]const u8{ "10.0.0.1/+8", "10.0.0.1/", "10.0.0.1/1_6", "10.0.0.1/-1", "10.0.0.1/9999" }) |s| {
+        try testing.expectError(error.InvalidCIDR, types.parseIPNet(s));
+    }
+}
+
+test "parseIP accepts every IPv6 notation" {
+    const tail = [_]u8{ 192, 0, 2, 1 };
+    try testing.expect((try types.parseIP("::ffff:192.0.2.1")).eql((nl.Address{ .v4 = tail }).toV4Mapped()));
+    const full = nl.Address{ .v6 = .{ 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 192, 0, 2, 1 } };
+    try testing.expect((try types.parseIP("1:2:3:4:5:6:192.0.2.1")).eql(full));
+    try testing.expect((try types.parseIP("1:2:3:4:5:6:C000:201")).eql(full));
+    var one_gap = full;
+    one_gap.v6[14] = 0;
+    one_gap.v6[15] = 0;
+    try testing.expect((try types.parseIP("1:2:3:4:5:6:c000::")).eql(one_gap));
+    try testing.expect((try types.parseIP("::")).isZero());
+}
+
+test "sequence numbers wrap and skip zero" {
+    var sock = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
+    defer sock.close();
+    sock.seq = std.math.maxInt(u32);
+    try testing.expectEqual(@as(u32, 1), sock.getNextSeq());
+}
+
+test "a reply larger than the buffer is reported" {
+    var sock = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
+    defer sock.close();
+    var req = nl.NetlinkRequest.init(nl.RTM_GETLINK, nl.NLM_F_DUMP);
+    req.addData(std.mem.asBytes(&nl.IfInfoMsg{ .family = nl.FAMILY_ALL }));
+    var out: [256]u8 = undefined;
+    try sock.send(out[0..req.serialize(&out)]);
+    var tiny: [32]u8 = undefined;
+    try testing.expectError(error.MessageTruncated, sock.receive(&tiny));
+}
+
+test "a rejected request leaves errno and message, the next one clears them" {
+    var sock = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
+    defer sock.close();
+    try testing.expectError(error.LinkNotFound, netlink.linkByIndex(&sock, 0x7ffffff0));
+    // An unprivileged change is refused; the reason is not flattened away.
+    var req = nl.NetlinkRequest.init(nl.RTM_SETLINK, nl.NLM_F_ACK);
+    req.addData(std.mem.asBytes(&nl.IfInfoMsg{ .family = nl.FAMILY_ALL, .index = 0x7ffffff0 }));
+    try testing.expectError(error.NetlinkError, req.executeDiscard(&sock));
+    try testing.expect(sock.last_errno != 0);
+    _ = try netlink.linkByIndex(&sock, 1);
+    try testing.expectEqual(@as(u32, 0), sock.last_errno);
+    try testing.expectEqual(@as(usize, 0), sock.lastExtAck().len);
 }
 
 test "parseIPNet rejects a prefix longer than the address" {

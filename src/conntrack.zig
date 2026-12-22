@@ -15,6 +15,8 @@ pub const ConntrackError = error{
     OutOfMemory,
     SocketError,
     DumpInterrupted,
+    // The request does not fit the request buffer and was not sent.
+    RequestTooLarge,
     Unexpected,
     // The flow cannot be expressed as a request: the family is neither IPv4
     // nor IPv6, or a tuple address is missing or of the other family.
@@ -576,9 +578,7 @@ fn dumpFlows(
 }
 
 fn execute(sock: *nl.NetlinkSocket, req: *nl.NetlinkRequest) ConntrackError!void {
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // The netlink message type of a conntrack operation on a table.

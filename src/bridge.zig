@@ -58,6 +58,8 @@ pub const BridgeError = error{
     OutOfMemory,
     SocketError,
     DumpInterrupted,
+    // The request does not fit the request buffer and was not sent.
+    RequestTooLarge,
     Unexpected,
 };
 
@@ -245,9 +247,7 @@ fn vlanModify(sock: *nl.NetlinkSocket, msg_type: u16, link_index: i32, change: B
 }
 
 fn execute(sock: *nl.NetlinkSocket, req: *nl.NetlinkRequest) BridgeError!void {
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // Append one attribute to `buf` at `off` and return the offset after it,

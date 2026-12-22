@@ -187,9 +187,7 @@ fn routeHandle(sock: *nl.NetlinkSocket, route: *const types.Route, req: *nl.Netl
     try buildRouteRequest(req, route);
     if (req.overflowed) return error.RequestTooLarge;
 
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // The address family of a route request: the explicit `family` if set,

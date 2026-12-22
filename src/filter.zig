@@ -1025,9 +1025,7 @@ pub fn chainList(sock: *nl.NetlinkSocket, link_index: i32, parent: u32, allocato
 }
 
 fn execute(sock: *nl.NetlinkSocket, req: *nl.NetlinkRequest) FilterError!void {
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // =============================================================================

@@ -868,36 +868,55 @@ pub const NetlinkSocket = struct {
             .pid = 0,
             .groups = 0,
         };
-        const rc = linux.sendto(
-            self.fd,
-            data.ptr,
-            data.len,
-            0,
-            @ptrCast(&dest_sa),
-            @sizeOf(linux.sockaddr.nl),
-        );
-        if (linux.errno(rc) != .SUCCESS) return error.SendFailed;
+        while (true) {
+            const rc = linux.sendto(
+                self.fd,
+                data.ptr,
+                data.len,
+                0,
+                @ptrCast(&dest_sa),
+                @sizeOf(linux.sockaddr.nl),
+            );
+            switch (linux.errno(rc)) {
+                .SUCCESS => return,
+                .INTR => continue,
+                else => return error.SendFailed,
+            }
+        }
     }
 
+    // Receive one datagram into `buf`. A datagram larger than `buf` is lost
+    // and reported as MessageTruncated.
     pub fn receive(self: *NetlinkSocket, buf: []u8) !struct { len: usize, pid: u32 } {
-        var from_sa: linux.sockaddr.nl = undefined;
-        var from_len: u32 = @sizeOf(linux.sockaddr.nl);
-        const rc = linux.recvfrom(
-            self.fd,
-            buf.ptr,
-            buf.len,
-            0,
-            @ptrCast(&from_sa),
-            &from_len,
-        );
-        if (linux.errno(rc) != .SUCCESS) return error.RecvFailed;
-        const n: usize = @intCast(rc);
-        if (n < @sizeOf(NlMsgHdr)) return error.ShortRead;
-        return .{ .len = n, .pid = from_sa.pid };
+        while (true) {
+            var from_sa: linux.sockaddr.nl = undefined;
+            var from_len: u32 = @sizeOf(linux.sockaddr.nl);
+            // With MSG_TRUNC the kernel reports the real datagram length.
+            const rc = linux.recvfrom(
+                self.fd,
+                buf.ptr,
+                buf.len,
+                linux.MSG.TRUNC,
+                @ptrCast(&from_sa),
+                &from_len,
+            );
+            switch (linux.errno(rc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => return error.RecvFailed,
+            }
+            const n: usize = @intCast(rc);
+            if (n > buf.len) return error.MessageTruncated;
+            if (n < @sizeOf(NlMsgHdr)) return error.ShortRead;
+            return .{ .len = n, .pid = from_sa.pid };
+        }
     }
 
+    // Sequence numbers wrap around and skip 0, which the kernel uses for
+    // messages that answer no request.
     pub fn getNextSeq(self: *NetlinkSocket) u32 {
-        self.seq += 1;
+        self.seq +%= 1;
+        if (self.seq == 0) self.seq = 1;
         return self.seq;
     }
 };
@@ -1019,11 +1038,37 @@ pub const NetlinkRequest = struct {
         return total;
     }
 
-    pub fn execute(self: *NetlinkRequest, sock: *NetlinkSocket) ![][]u8 {
+    // What sending a request and collecting its replies can fail with. Only
+    // NetlinkError comes from the kernel rejecting the request; `last_errno`
+    // and `lastExtAck` of the socket then hold the reason.
+    pub const ExecuteError = error{
+        NetlinkError,
+        SendFailed,
+        RecvFailed,
+        ShortRead,
+        WrongSenderPid,
+        InvalidMessage,
+        OutOfMemory,
+        DumpInterrupted,
+        RequestTooLarge,
+    };
+
+    pub fn execute(self: *NetlinkRequest, sock: *NetlinkSocket) ExecuteError![][]u8 {
         return self.executeAlloc(sock, std.heap.page_allocator);
     }
 
-    pub fn executeAlloc(self: *NetlinkRequest, sock: *NetlinkSocket, allocator: std.mem.Allocator) ![][]u8 {
+    // Send a request whose reply carries no data of interest, such as one
+    // that is only acknowledged.
+    pub fn executeDiscard(self: *NetlinkRequest, sock: *NetlinkSocket) ExecuteError!void {
+        const allocator = std.heap.page_allocator;
+        const result = try self.executeAlloc(sock, allocator);
+        for (result) |item| allocator.free(item);
+        allocator.free(result);
+    }
+
+    // Send the request and return the payloads of its replies, one slice per
+    // message, all owned by the caller.
+    pub fn executeAlloc(self: *NetlinkRequest, sock: *NetlinkSocket, allocator: std.mem.Allocator) ExecuteError![][]u8 {
         const max_attempts: u8 = if (sock.retry_dump_interrupted) MAX_DUMP_RETRIES else 1;
         var attempt: u8 = 0;
         while (true) {
@@ -1039,10 +1084,11 @@ pub const NetlinkRequest = struct {
         }
     }
 
-    fn executeOnce(self: *NetlinkRequest, sock: *NetlinkSocket, allocator: std.mem.Allocator) ![][]u8 {
+    fn executeOnce(self: *NetlinkRequest, sock: *NetlinkSocket, allocator: std.mem.Allocator) ExecuteError![][]u8 {
         if (self.overflowed) return error.RequestTooLarge;
-        // Only a rejection by the kernel sets it again.
+        // Only a rejection by the kernel sets these again.
         sock.last_errno = 0;
+        sock.extack_len = 0;
         self.hdr.seq = sock.getNextSeq();
         self.hdr.pid = sock.sa.pid;
 
@@ -1060,14 +1106,17 @@ pub const NetlinkRequest = struct {
         var dump_interrupted = false;
 
         while (true) {
-            const recv = try sock.receive(&recv_buf);
+            const recv = sock.receive(&recv_buf) catch |err| switch (err) {
+                error.MessageTruncated => return error.InvalidMessage,
+                else => |e| return e,
+            };
             if (recv.pid != PID_KERNEL) return error.WrongSenderPid;
 
             var offset: usize = 0;
             while (offset + @sizeOf(NlMsgHdr) <= recv.len) {
                 // Copy the header out: the receive buffer has no alignment guarantee.
                 const hdr = bytesAsValue(NlMsgHdr, recv_buf[offset..]);
-                if (hdr.len < @sizeOf(NlMsgHdr)) return error.InvalidMessage;
+                if (hdr.len < @sizeOf(NlMsgHdr) or hdr.len > recv.len - offset) return error.InvalidMessage;
 
                 if (hdr.seq != self.hdr.seq) {
                     offset += nlmsgAlign(hdr.len);
@@ -1084,6 +1133,9 @@ pub const NetlinkRequest = struct {
                         const done: i32 = @bitCast(std.mem.readInt(u32, recv_buf[offset + @sizeOf(NlMsgHdr) ..][0..4], native_endian));
                         if (done < 0) {
                             sock.last_errno = @intCast(-@as(i64, done));
+                            if (hdr.flags & NLM_F_ACK_TLVS != 0) {
+                                captureExtAck(sock, recv_buf[offset + @sizeOf(NlMsgHdr) + 4 .. offset + hdr.len]);
+                            }
                             return error.NetlinkError;
                         }
                     }
@@ -1096,23 +1148,20 @@ pub const NetlinkRequest = struct {
                     if (hdr.len < @sizeOf(NlMsgHdr) + 4) return error.InvalidMessage;
                     const err_bytes = recv_buf[offset + @sizeOf(NlMsgHdr) ..][0..4];
                     const errno: i32 = @bitCast(std.mem.readInt(u32, err_bytes, native_endian));
-                    sock.last_errno = if (errno < 0) @intCast(-errno) else 0;
+                    sock.last_errno = if (errno < 0) @intCast(-@as(i64, errno)) else 0;
                     if (errno == 0) {
-                        sock.extack_len = 0;
                         return try results.toOwnedSlice(allocator);
                     }
                     // Capture extack message if the kernel sent one.
-                    const err_msg_end = offset + hdr.len;
-                    if (err_msg_end <= recv.len) {
-                        parseExtAck(sock, recv_buf[offset..err_msg_end], hdr.flags);
-                    }
+                    parseExtAck(sock, recv_buf[offset..][0..hdr.len], hdr.flags);
                     return error.NetlinkError;
                 }
 
                 const payload_start = offset + @sizeOf(NlMsgHdr);
                 const payload_end = offset + hdr.len;
-                if (payload_end <= recv.len and payload_start < payload_end) {
+                if (payload_start < payload_end) {
                     const data = try allocator.dupe(u8, recv_buf[payload_start..payload_end]);
+                    errdefer allocator.free(data);
                     try results.append(allocator, data);
                 }
 
@@ -1150,7 +1199,12 @@ fn parseExtAck(sock: *NetlinkSocket, msg: []const u8, flags: u16) void {
     }
 
     if (off >= msg.len) return;
-    var iter = parseAttrs(msg[off..]);
+    captureExtAck(sock, msg[off..]);
+}
+
+// Copy the NLMSGERR_ATTR_MSG text among `attrs` into the socket.
+fn captureExtAck(sock: *NetlinkSocket, attrs: []const u8) void {
+    var iter = parseAttrs(attrs);
     while (iter.next()) |attr| {
         if (attr.type_ == NLMSGERR_ATTR_MSG) {
             const text_end = std.mem.indexOfScalar(u8, attr.data, 0) orelse attr.data.len;

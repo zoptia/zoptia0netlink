@@ -1459,7 +1459,7 @@ pub fn linkByName(sock: *nl.NetlinkSocket, name: []const u8) LinkError!types.Lin
 // is `alias`. The kernel cannot look a link up by alias, so this walks the
 // whole link list.
 pub fn linkByAlias(sock: *nl.NetlinkSocket, alias: []const u8) LinkError!types.LinkAttrs {
-    const links = linkList(sock, std.heap.page_allocator) catch return error.NetlinkError;
+    const links = try linkList(sock, std.heap.page_allocator);
     defer std.heap.page_allocator.free(links);
 
     for (links) |link| {
@@ -2376,9 +2376,7 @@ pub fn linkSetXdpFdWithFlags(sock: *nl.NetlinkSocket, index: i32, fd: i32, flags
     var req = nl.NetlinkRequest.init(nl.RTM_SETLINK, nl.NLM_F_ACK);
     buildSetXdpRequest(&req, index, fd, flags);
 
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // Fill `req` with the RTM_SETLINK payload that attaches an XDP program.
@@ -2411,9 +2409,7 @@ pub fn linkSetUp(sock: *nl.NetlinkSocket, index: i32) LinkAddError!void {
     };
     req.addData(std.mem.asBytes(&msg));
 
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // linkSetDown brings a link down.
@@ -2428,9 +2424,7 @@ pub fn linkSetDown(sock: *nl.NetlinkSocket, index: i32) LinkAddError!void {
     };
     req.addData(std.mem.asBytes(&msg));
 
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // linkSetMTU sets the MTU of a link.
@@ -2449,9 +2443,7 @@ pub fn linkSetMTU(sock: *nl.NetlinkSocket, index: i32, mtu: u32) LinkAddError!vo
     defer mtu_attr.deinit();
     req.addRtAttr(&mtu_attr);
 
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // linkSetName renames a link.
@@ -2474,9 +2466,7 @@ pub fn linkSetName(sock: *nl.NetlinkSocket, index: i32, name: []const u8) LinkAd
     defer name_attr.deinit();
     req.addRtAttr(&name_attr);
 
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // linkSetMaster assigns a master device.
@@ -2495,9 +2485,7 @@ pub fn linkSetMaster(sock: *nl.NetlinkSocket, index: i32, master_index: i32) Lin
     defer attr.deinit();
     req.addRtAttr(&attr);
 
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // linkSetNoMaster removes the master device.
@@ -2518,9 +2506,7 @@ pub fn linkSetARPOff(sock: *nl.NetlinkSocket, index: i32) LinkAddError!void {
     };
     req.addData(std.mem.asBytes(&msg));
 
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // linkSetARPOn enables ARP on a link.
@@ -2534,9 +2520,7 @@ pub fn linkSetARPOn(sock: *nl.NetlinkSocket, index: i32) LinkAddError!void {
     };
     req.addData(std.mem.asBytes(&msg));
 
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // linkSetPromiscOn enables promiscuous mode.
@@ -2551,9 +2535,7 @@ pub fn linkSetPromiscOn(sock: *nl.NetlinkSocket, index: i32) LinkAddError!void {
     };
     req.addData(std.mem.asBytes(&msg));
 
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // linkSetPromiscOff disables promiscuous mode.
@@ -2567,9 +2549,7 @@ pub fn linkSetPromiscOff(sock: *nl.NetlinkSocket, index: i32) LinkAddError!void 
     };
     req.addData(std.mem.asBytes(&msg));
 
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // linkSetHardwareAddr sets the hardware (MAC) address.
@@ -2586,7 +2566,5 @@ pub fn linkSetHardwareAddr(sock: *nl.NetlinkSocket, index: i32, hw_addr: [6]u8) 
     defer hw_attr.deinit();
     req.addRtAttr(&hw_attr);
 
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }

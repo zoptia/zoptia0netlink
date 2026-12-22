@@ -15,6 +15,8 @@ pub const NexthopError = error{
     OutOfMemory,
     SocketError,
     DumpInterrupted,
+    // The request does not fit the request buffer and was not sent.
+    RequestTooLarge,
     Unexpected,
     // The nexthop cannot be expressed as a valid request: resilient settings
     // without the resilient group type, or a group type without members.
@@ -75,9 +77,7 @@ pub fn nexthopList(sock: *nl.NetlinkSocket, allocator: std.mem.Allocator) ![]typ
 }
 
 fn execute(sock: *nl.NetlinkSocket, req: *nl.NetlinkRequest) NexthopError!void {
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch return error.NetlinkError;
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    try req.executeDiscard(sock);
 }
 
 // A group spans address families; otherwise the family follows the gateway

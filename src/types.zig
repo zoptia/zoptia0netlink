@@ -31,6 +31,8 @@ pub const Scope = enum(u8) {
     link = nl.RT_SCOPE_LINK,
     host = nl.RT_SCOPE_HOST,
     nowhere = nl.RT_SCOPE_NOWHERE,
+    // Any other value is a user-defined scope (`ip route add ... scope 100`).
+    _,
 
     pub fn toString(self: Scope) []const u8 {
         return switch (self) {
@@ -39,6 +41,7 @@ pub const Scope = enum(u8) {
             .link => "link",
             .host => "host",
             .nowhere => "nowhere",
+            _ => "user-defined",
         };
     }
 };
@@ -1560,7 +1563,7 @@ pub fn parseIPNet(cidr: []const u8) !IPNet {
     const sp = slash_pos orelse return error.InvalidCIDR;
     const ip_str = cidr[0..sp];
     const prefix_str = cidr[sp + 1 ..];
-    const prefix_len = std.fmt.parseInt(u8, prefix_str, 10) catch return error.InvalidCIDR;
+    const prefix_len: u8 = @intCast(parseDigits(prefix_str, 10, 3, 128) catch return error.InvalidCIDR);
     const ip = try parseIP(ip_str);
     if (prefix_len > @as(u8, if (ip == .v4) 32 else 128)) return error.InvalidCIDR;
     return .{ .ip = ip, .prefix_len = prefix_len };
@@ -1574,106 +1577,63 @@ pub fn parseIP(ip_str: []const u8) !nl.Address {
     return parseIPv4(ip_str);
 }
 
+// Strict dotted-quad notation. An octet with a leading zero is rejected
+// because some parsers read it as octal.
 fn parseIPv4(s: []const u8) !nl.Address {
     var result: [4]u8 = undefined;
-    var octet: u8 = 0;
-    var octet_idx: u8 = 0;
-    var has_digit = false;
-
-    for (s) |c| {
-        if (c == '.') {
-            if (!has_digit or octet_idx >= 3) return error.InvalidIP;
-            result[octet_idx] = octet;
-            octet_idx += 1;
-            octet = 0;
-            has_digit = false;
-        } else if (c >= '0' and c <= '9') {
-            const new_val = @as(u16, octet) * 10 + (c - '0');
-            if (new_val > 255) return error.InvalidIP;
-            octet = @intCast(new_val);
-            has_digit = true;
-        } else {
-            return error.InvalidIP;
-        }
+    var iter = std.mem.splitScalar(u8, s, '.');
+    for (&result) |*octet| {
+        const part = iter.next() orelse return error.InvalidIP;
+        octet.* = @intCast(try parseDigits(part, 10, 3, 255));
+        if (part.len > 1 and part[0] == '0') return error.InvalidIP;
     }
-    if (!has_digit or octet_idx != 3) return error.InvalidIP;
-    result[3] = octet;
+    if (iter.next() != null) return error.InvalidIP;
     return .{ .v4 = result };
+}
+
+// A number of 1 to `max_len` digits and nothing else: unlike
+// std.fmt.parseInt, no sign and no underscores.
+fn parseDigits(s: []const u8, base: u8, max_len: usize, max: u32) !u32 {
+    if (s.len == 0 or s.len > max_len) return error.InvalidIP;
+    var value: u32 = 0;
+    for (s) |c| value = value * base + (std.fmt.charToDigit(c, base) catch return error.InvalidIP);
+    if (value > max) return error.InvalidIP;
+    return value;
 }
 
 fn parseIPv6(s: []const u8) !nl.Address {
     var result: [16]u8 = @splat(0);
-
-    // simple IPv6 parser: handle "::" expansion
-    if (s.len == 0) return error.InvalidIP;
-
-    var parts: [8]u16 = @splat(0);
-    var part_count: u8 = 0;
-    var double_colon_pos: ?u8 = null;
-    var current: u16 = 0;
-    var has_digit_local = false;
-    var i: usize = 0;
-
-    while (i < s.len) {
-        if (s[i] == ':') {
-            if (i + 1 < s.len and s[i + 1] == ':') {
-                if (double_colon_pos != null) return error.InvalidIP;
-                if (has_digit_local) {
-                    if (part_count >= 8) return error.InvalidIP;
-                    parts[part_count] = current;
-                    part_count += 1;
-                }
-                double_colon_pos = part_count;
-                current = 0;
-                has_digit_local = false;
-                i += 2;
-                continue;
-            }
-            if (has_digit_local) {
-                if (part_count >= 8) return error.InvalidIP;
-                parts[part_count] = current;
-                part_count += 1;
-            }
-            current = 0;
-            has_digit_local = false;
-            i += 1;
-            continue;
-        }
-
-        const digit = std.fmt.charToDigit(s[i], 16) catch return error.InvalidIP;
-        current = current * 16 + digit;
-        has_digit_local = true;
-        i += 1;
+    if (std.mem.indexOf(u8, s, "::")) |pos| {
+        // "::" stands for at least one group of zeros.
+        var tail: [16]u8 = @splat(0);
+        const head_len = try parseIPv6Groups(s[0..pos], &result, false);
+        const tail_len = try parseIPv6Groups(s[pos + 2 ..], &tail, true);
+        if (head_len + tail_len > 14) return error.InvalidIP;
+        @memcpy(result[16 - tail_len ..], tail[0..tail_len]);
+    } else {
+        if (try parseIPv6Groups(s, &result, true) != 16) return error.InvalidIP;
     }
-    if (has_digit_local) {
-        if (part_count >= 8) return error.InvalidIP;
-        parts[part_count] = current;
-        part_count += 1;
-    }
-
-    if (double_colon_pos) |pos| {
-        const tail_len = part_count - pos;
-        const shift = 8 - part_count;
-        // move tail parts to the end
-        var j: u8 = 0;
-        while (j < tail_len) : (j += 1) {
-            parts[7 - j] = parts[part_count - 1 - j];
-        }
-        // zero fill the gap
-        j = pos;
-        while (j < pos + shift) : (j += 1) {
-            parts[j] = 0;
-        }
-    } else if (part_count != 8) {
-        return error.InvalidIP;
-    }
-
-    for (0..8) |idx| {
-        result[idx * 2] = @intCast(parts[idx] >> 8);
-        result[idx * 2 + 1] = @intCast(parts[idx] & 0xFF);
-    }
-
     return .{ .v6 = result };
+}
+
+// Parse colon-separated groups into `out` and return the number of bytes
+// written. The last group may be a dotted-quad IPv4 address if `allow_v4`.
+fn parseIPv6Groups(s: []const u8, out: *[16]u8, allow_v4: bool) !usize {
+    if (s.len == 0) return 0;
+    var len: usize = 0;
+    var iter = std.mem.splitScalar(u8, s, ':');
+    while (iter.next()) |part| {
+        if (allow_v4 and iter.peek() == null and std.mem.indexOfScalar(u8, part, '.') != null) {
+            if (len + 4 > out.len) return error.InvalidIP;
+            const v4 = try parseIPv4(part);
+            @memcpy(out[len..][0..4], &v4.v4);
+            return len + 4;
+        }
+        if (len + 2 > out.len) return error.InvalidIP;
+        std.mem.writeInt(u16, out[len..][0..2], @intCast(try parseDigits(part, 16, 4, 0xffff)), .big);
+        len += 2;
+    }
+    return len;
 }
 
 // newIPNet creates an IPNet with a /32 or /128 mask.
