@@ -1,7 +1,6 @@
 const std = @import("std");
 const nl = @import("nl.zig");
 const qdisc = @import("qdisc.zig");
-const linux = std.os.linux;
 const native_endian = @import("builtin").target.cpu.arch.endian();
 
 pub const FilterError = error{
@@ -58,6 +57,7 @@ pub const ETH_P_ALL: u16 = 0x0003;
 pub const ETH_P_IP: u16 = 0x0800;
 pub const ETH_P_8021Q: u16 = 0x8100;
 pub const ETH_P_IPV6: u16 = 0x86DD;
+pub const ETH_P_8021AD: u16 = 0x88A8;
 
 pub const IPPROTO_ICMP: u8 = 1;
 pub const IPPROTO_TCP: u8 = 6;
@@ -220,8 +220,6 @@ pub const TC_LINKLAYER_ATM: u8 = 2;
 pub const TC_LINKLAYER_MASK: u8 = 0x0F;
 // Size in bytes of a rate table attribute (256 native u32 entries).
 pub const TC_RTAB_SIZE: usize = 1024;
-const ATM_CELL_SIZE: u64 = 53;
-const ATM_CELL_PAYLOAD: u64 = 48;
 
 // gact action.
 pub const TCA_GACT_TM: u16 = 1;
@@ -361,14 +359,7 @@ pub const TcTunnelKey = extern struct {
     t_action: i32 = 0,
 };
 
-pub const TcRateSpec = extern struct {
-    cell_log: u8 = 0,
-    linklayer: u8 = 0,
-    overhead: u16 = 0,
-    cell_align: i16 = 0,
-    mpu: u16 = 0,
-    rate: u32 = 0,
-};
+pub const TcRateSpec = qdisc.TcRateSpec;
 
 pub const TcPolice = extern struct {
     index: u32 = 0,
@@ -448,38 +439,24 @@ pub fn isGotoChain(action: i32) bool {
 pub const PschedClock = struct {
     tick_in_usec: f64 = 15.625,
     clock_factor: f64 = 1,
-};
 
-const time_units_per_sec: f64 = 1000000;
+    fn fromClock(c: qdisc.Clock) PschedClock {
+        return .{ .tick_in_usec = c.tick_in_usec, .clock_factor = c.clock_factor };
+    }
+
+    fn toClock(self: PschedClock) qdisc.Clock {
+        return .{ .tick_in_usec = self.tick_in_usec, .clock_factor = self.clock_factor, .hz = qdisc.Clock.default.hz };
+    }
+};
 
 // Decode the contents of /proc/net/psched (four hexadecimal words).
 pub fn parsePsched(text: []const u8) ?PschedClock {
-    var vals: [4]u64 = undefined;
-    var it = std.mem.tokenizeAny(u8, text, " \t\n");
-    for (&vals) |*v| {
-        const word = it.next() orelse return null;
-        v.* = std.fmt.parseInt(u32, word, 16) catch return null;
-    }
-    if (vals[1] == 0 or vals[2] == 0) return null;
-    // Kernels with a nanosecond clock report a meaningless first word.
-    if (vals[2] == 1000000000) vals[0] = vals[1];
-    const clock_factor = @as(f64, @floatFromInt(vals[2])) / time_units_per_sec;
-    const tick_in_usec = @as(f64, @floatFromInt(vals[0])) / @as(f64, @floatFromInt(vals[1])) * clock_factor;
-    if (tick_in_usec == 0) return null;
-    return .{ .tick_in_usec = tick_in_usec, .clock_factor = clock_factor };
+    return .fromClock(qdisc.parsePsched(text) orelse return null);
 }
 
-// Read the scheduler clock of the running kernel. Falls back to the values of
-// every kernel since 2.6.x high-resolution timers when /proc is unavailable.
+// The scheduler clock of the running kernel, as cached by qdisc.clock.
 pub fn pschedClock() PschedClock {
-    const rc = linux.open("/proc/net/psched", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-    if (linux.errno(rc) != .SUCCESS) return .{};
-    const fd: i32 = @intCast(rc);
-    defer _ = linux.close(fd);
-    var buf: [128]u8 = undefined;
-    const n = linux.read(fd, &buf, buf.len);
-    if (linux.errno(n) != .SUCCESS) return .{};
-    return parsePsched(buf[0..n]) orelse .{};
+    return .fromClock(qdisc.clock());
 }
 
 // A clock that is only read from the kernel when a police action needs it.
@@ -492,26 +469,14 @@ const ClockSource = struct {
     }
 };
 
-fn toU32(v: f64) u32 {
-    return std.math.lossyCast(u32, v);
-}
-
 // Clock ticks needed to send `size` bytes at `rate` bytes per second.
 pub fn xmitTime(clock: PschedClock, rate: u64, size: u32) u32 {
-    const usec = toU32(time_units_per_sec * (@as(f64, @floatFromInt(size)) / @as(f64, @floatFromInt(rate))));
-    return toU32(@as(f64, @floatFromInt(usec)) * clock.tick_in_usec);
+    return clock.toClock().xmitTime(rate, size);
 }
 
 // Bytes sent in `ticks` clock ticks at `rate` bytes per second.
 pub fn xmitSize(clock: PschedClock, rate: u64, ticks: u32) u32 {
-    const usec = toU32(@as(f64, @floatFromInt(ticks)) / clock.tick_in_usec);
-    return toU32(@as(f64, @floatFromInt(rate)) * @as(f64, @floatFromInt(usec)) / time_units_per_sec);
-}
-
-fn adjustSize(size: u64, mpu: u64, link_layer: u8) u64 {
-    const sz = @max(size, mpu);
-    if (link_layer != TC_LINKLAYER_ATM) return sz;
-    return (sz + ATM_CELL_PAYLOAD - 1) / ATM_CELL_PAYLOAD * ATM_CELL_SIZE;
+    return clock.toClock().xmitSize(rate, ticks);
 }
 
 // Fill a rate table for `rate` and complete the rate spec. A negative
@@ -524,22 +489,9 @@ pub fn calcRtable(
     mtu: u32,
     link_layer: u8,
 ) error{InvalidCellLog}!u8 {
-    const effective_mtu: u32 = if (mtu == 0) 2047 else mtu;
-    var log: u5 = 0;
-    if (cell_log < 0) {
-        while ((effective_mtu >> log) > 255) log += 1;
-    } else {
-        if (cell_log > 31) return error.InvalidCellLog;
-        log = @intCast(cell_log);
-    }
-    for (rtab, 0..) |*entry, i| {
-        const sz = adjustSize(@as(u64, i + 1) << log, rate.mpu, link_layer);
-        entry.* = xmitTime(clock, rate.rate, std.math.lossyCast(u32, sz));
-    }
-    rate.cell_align = -1;
-    rate.cell_log = log;
-    rate.linklayer = link_layer & TC_LINKLAYER_MASK;
-    return log;
+    if (cell_log > 31) return error.InvalidCellLog;
+    const log: ?u8 = if (cell_log < 0) null else @intCast(cell_log);
+    return qdisc.calcRtable(clock.toClock(), rate, rtab, log, mtu, link_layer);
 }
 
 // =============================================================================
@@ -613,6 +565,11 @@ pub const ActionTimestamp = struct {
 
 // The settings every action has. `action` is the verdict (TC_ACT_*).
 // statistics and timestamp are filled by the kernel and ignored in requests.
+//
+// An index of 0 lets the kernel allocate one. The index of an action that
+// already exists attaches that action, shared, and the kernel ignores every
+// other setting. Actions from filterList carry their index: clear it to add
+// an independent copy or to change a setting.
 pub const ActionAttrs = struct {
     index: u32 = 0,
     capab: u32 = 0,
@@ -767,6 +724,10 @@ pub const Action = struct {
 pub const ActionList = struct {
     items: [max_actions]Action = @splat(.{}),
     len: u8 = 0,
+    // Set when decoding dropped actions: there were more than max_actions, or
+    // one of a kind this library does not know. Such a list is refused in
+    // requests, as the filter would lose those actions.
+    incomplete: bool = false,
 
     pub fn append(self: *ActionList, action: Action) error{TooManyActions}!void {
         if (self.len >= max_actions) return error.TooManyActions;
@@ -810,6 +771,9 @@ pub const U32Sel = struct {
     hmask: u32 = 0,
     keys: [max_u32_keys]U32Key = @splat(.{}),
     keys_len: u8 = 0,
+    // Set when decoding dropped keys beyond max_u32_keys. Such a selector is
+    // refused in requests, as it would match more packets.
+    incomplete: bool = false,
 
     pub fn addKey(self: *U32Sel, key: U32Key) error{TooManyKeys}!void {
         if (self.keys_len >= max_u32_keys) return error.TooManyKeys;
@@ -829,11 +793,13 @@ pub const U32 = struct {
     hash: u32 = 0,
     link: u32 = 0,
     // Shorthand for a leading redirect action to this link. When listing it
-    // holds the link of the last mirred action.
+    // holds the link of the last mirred action, so it adds nothing to a
+    // request whose actions already hold a mirred to this link.
     redir_index: i32 = 0,
     // Without a selector the filter matches every packet.
     sel: ?U32Sel = null,
     actions: ActionList = .{},
+    // Cannot be combined with actions or redir_index.
     police: ?DirectPolice = null,
 };
 
@@ -841,6 +807,7 @@ pub const Fw = struct {
     class_id: u32 = 0,
     in_dev: Name = .{},
     mask: u32 = 0,
+    // Cannot be combined with actions.
     police: ?DirectPolice = null,
     actions: ActionList = .{},
 };
@@ -852,7 +819,10 @@ pub const MatchAll = struct {
 
 // Flower matches. An address without a mask matches exactly; a mask must be
 // of the same family as its address. Ports, eth_type, vlan_id and enc_key_id
-// are in host byte order. src_port and dest_port need ip_proto.
+// are in host byte order. Ports and port ranges need ip_proto to be TCP, UDP
+// or SCTP; a range needs a minimum below its maximum. ip_proto needs eth_type
+// to be IPv4 or IPv6 and vlan_id needs a VLAN eth_type; left at 0, eth_type is
+// taken from the filter's protocol or set to 802.1Q respectively.
 pub const Flower = struct {
     class_id: u32 = 0,
     dest_ip: ?nl.Address = null,
@@ -948,11 +918,12 @@ pub fn filterReplace(sock: *nl.NetlinkSocket, filter: *const Filter) FilterError
     return execute(sock, &req);
 }
 
-// filterDel deletes a filter.
+// filterDel deletes a filter, identified by link, parent, priority, protocol,
+// chain, kind and handle. Without a handle all filters of that priority go.
 // Equivalent to: `tc filter del $filter`
 pub fn filterDel(sock: *nl.NetlinkSocket, filter: *const Filter) FilterError!void {
     var req = nl.NetlinkRequest.init(nl.RTM_DELTFILTER, nl.NLM_F_ACK);
-    try buildFilterRequest(&req, filter);
+    try buildFilterDelRequest(&req, filter);
     return execute(sock, &req);
 }
 
@@ -1080,10 +1051,9 @@ const AttrWriter = struct {
     }
 };
 
-// Fill `req` with the tcmsg and attributes of a filter request (new, replace
-// or delete). On error the request is left as it was. A police action reads
-// the kernel clock from /proc/net/psched; use buildFilterRequestClock to
-// supply one instead.
+// Fill `req` with the tcmsg and attributes of an RTM_NEWTFILTER request. On
+// error the request is left as it was. A police action uses the scheduler
+// clock (see qdisc.clock); use buildFilterRequestClock to supply another.
 pub fn buildFilterRequest(req: *nl.NetlinkRequest, filter: *const Filter) BuildError!void {
     var clock = ClockSource{ .clock = null };
     return buildFilter(req, filter, &clock);
@@ -1095,7 +1065,10 @@ pub fn buildFilterRequestClock(req: *nl.NetlinkRequest, filter: *const Filter, c
     return buildFilter(req, filter, &source);
 }
 
-fn buildFilter(req: *nl.NetlinkRequest, filter: *const Filter, clock: *ClockSource) BuildError!void {
+// Fill `req` with the tcmsg and attributes of an RTM_DELTFILTER request. The
+// kernel does not look at the options, so none are sent and any filter that
+// can be listed can be deleted. On error the request is left as it was.
+pub fn buildFilterDelRequest(req: *nl.NetlinkRequest, filter: *const Filter) BuildError!void {
     const saved_len = req.data_len;
     errdefer req.data_len = saved_len;
 
@@ -1116,18 +1089,25 @@ fn buildFilter(req: *nl.NetlinkRequest, filter: *const Filter, clock: *ClockSour
     const kind = filter.kindName();
     if (kind.len == 0) return error.InvalidFilter;
     try w.putStr(TCA_KIND, kind);
+}
 
+fn buildFilter(req: *nl.NetlinkRequest, filter: *const Filter, clock: *ClockSource) BuildError!void {
+    const saved_len = req.data_len;
+    errdefer req.data_len = saved_len;
+
+    try buildFilterDelRequest(req, filter);
+    const w = AttrWriter{ .req = req };
     const options = try w.begin(TCA_OPTIONS);
     switch (filter.kind) {
         .u32 => |*f| try encodeU32(w, f, clock),
         .fw => |*f| try encodeFw(w, f, clock),
         .matchall => |*f| {
             const acts = try w.begin(TCA_MATCHALL_ACT);
-            try encodeActions(w, f.actions.slice(), TCA_ACT_TAB, clock);
+            try encodeActionList(w, &f.actions, TCA_ACT_TAB, clock);
             w.end(acts);
             if (f.class_id != 0) try w.put(TCA_MATCHALL_CLASSID, &nl.uint32Attr(f.class_id));
         },
-        .flower => |*f| try encodeFlower(w, f, clock),
+        .flower => |*f| try encodeFlower(w, f, filter.attrs.protocol, clock),
         .bpf => |*f| {
             if (f.class_id != 0) try w.put(TCA_BPF_CLASSID, &nl.uint32Attr(f.class_id));
             if (f.fd >= 0) try w.put(TCA_BPF_FD, &nl.uint32Attr(@intCast(f.fd)));
@@ -1144,7 +1124,7 @@ fn encodeU32(w: AttrWriter, f: *const U32, clock: *ClockSource) BuildError!void 
     // Without a selector, one all-zero key matches everything.
     const match_all = U32Sel{ .flags = TC_U32_TERMINAL, .keys_len = 1 };
     const sel = if (f.sel) |*s| s else &match_all;
-    if (sel.keys_len > max_u32_keys) return error.InvalidFilter;
+    if (sel.keys_len > max_u32_keys or sel.incomplete) return error.InvalidFilter;
 
     const keys = sel.getKeys();
     const dst = try w.reserve(TCA_U32_SEL, @sizeOf(TcU32SelHdr) + keys.len * @sizeOf(TcU32Key));
@@ -1177,6 +1157,8 @@ fn encodeU32(w: AttrWriter, f: *const U32, clock: *ClockSource) BuildError!void 
     if (f.hash != 0) try w.put(TCA_U32_HASH, &nl.uint32Attr(f.hash));
     if (f.link != 0) try w.put(TCA_U32_LINK, &nl.uint32Attr(f.link));
     if (f.police) |*p| {
+        // The kernel ignores the action table next to a police.
+        if (f.redir_index != 0 or f.actions.len != 0) return error.InvalidFilter;
         const police = try w.begin(TCA_U32_POLICE);
         encodePolice(w, &p.attrs, &p.police, clock) catch |err| return directPoliceError(err);
         w.end(police);
@@ -1184,11 +1166,14 @@ fn encodeU32(w: AttrWriter, f: *const U32, clock: *ClockSource) BuildError!void 
 
     const acts = try w.begin(TCA_U32_ACT);
     var index: u16 = TCA_ACT_TAB;
-    if (f.redir_index != 0) {
+    const redirected = for (f.actions.slice()) |action| {
+        if (action.kind == .mirred and action.kind.mirred.ifindex == f.redir_index) break true;
+    } else false;
+    if (f.redir_index != 0 and !redirected) {
         try encodeActions(w, &.{Action.redirect(f.redir_index)}, index, clock);
         index += 1;
     }
-    try encodeActions(w, f.actions.slice(), index, clock);
+    try encodeActionList(w, &f.actions, index, clock);
     w.end(acts);
 }
 
@@ -1199,13 +1184,15 @@ fn encodeFw(w: AttrWriter, f: *const Fw, clock: *ClockSource) BuildError!void {
         try w.putStr(TCA_FW_INDEV, f.in_dev.get());
     }
     if (f.police) |*p| {
+        // The kernel ignores the action table next to a police.
+        if (f.actions.len != 0) return error.InvalidFilter;
         const police = try w.begin(TCA_FW_POLICE);
         encodePolice(w, &p.attrs, &p.police, clock) catch |err| return directPoliceError(err);
         w.end(police);
     }
     if (f.class_id != 0) try w.put(TCA_FW_CLASSID, &nl.uint32Attr(f.class_id));
     const acts = try w.begin(TCA_FW_ACT);
-    try encodeActions(w, f.actions.slice(), TCA_ACT_TAB, clock);
+    try encodeActionList(w, &f.actions, TCA_ACT_TAB, clock);
     w.end(acts);
 }
 
@@ -1245,8 +1232,35 @@ fn encodeFlowerIP(
     }
 }
 
-fn encodeFlower(w: AttrWriter, f: *const Flower, clock: *ClockSource) BuildError!void {
-    if (f.eth_type != 0) try w.put(TCA_FLOWER_KEY_ETH_TYPE, &nl.uint16AttrBE(f.eth_type));
+// The Ethernet type a flower filter has to match. The kernel silently ignores
+// matches that do not belong to it: the filter would then apply to packets it
+// was meant to leave alone, so such combinations are refused.
+fn flowerEthType(f: *const Flower, protocol: u16) error{InvalidFilter}!u16 {
+    const has_ports = f.src_port != 0 or f.dest_port != 0 or
+        f.src_port_range_min != 0 or f.src_port_range_max != 0 or
+        f.dst_port_range_min != 0 or f.dst_port_range_max != 0;
+    if (has_ports) switch (f.ip_proto orelse return error.InvalidFilter) {
+        IPPROTO_TCP, IPPROTO_UDP, IPPROTO_SCTP => {},
+        else => return error.InvalidFilter,
+    };
+
+    var eth_type = f.eth_type;
+    if (f.vlan_id != 0) {
+        if (eth_type == 0) eth_type = ETH_P_8021Q;
+        // The VLAN id has 12 bits.
+        if (f.vlan_id > 0xfff) return error.InvalidFilter;
+        if (eth_type != ETH_P_8021Q and eth_type != ETH_P_8021AD) return error.InvalidFilter;
+    }
+    if (f.ip_proto != null) {
+        if (eth_type == 0) eth_type = protocol;
+        if (eth_type != ETH_P_IP and eth_type != ETH_P_IPV6) return error.InvalidFilter;
+    }
+    return eth_type;
+}
+
+fn encodeFlower(w: AttrWriter, f: *const Flower, protocol: u16, clock: *ClockSource) BuildError!void {
+    const eth_type = try flowerEthType(f, protocol);
+    if (eth_type != 0) try w.put(TCA_FLOWER_KEY_ETH_TYPE, &nl.uint16AttrBE(eth_type));
     if (f.src_ip) |ip| {
         try encodeFlowerIP(w, ip, f.src_ip_mask, TCA_FLOWER_KEY_IPV4_SRC, TCA_FLOWER_KEY_IPV6_SRC, TCA_FLOWER_KEY_IPV4_SRC_MASK, TCA_FLOWER_KEY_IPV6_SRC_MASK);
     }
@@ -1267,29 +1281,29 @@ fn encodeFlower(w: AttrWriter, f: *const Flower, clock: *ClockSource) BuildError
     if (f.ip_proto) |proto| {
         try w.put(TCA_FLOWER_KEY_IP_PROTO, &nl.uint8Attr(proto));
         if (f.src_port != 0) {
-            const attr_type: ?u16 = switch (proto) {
+            const attr_type: u16 = switch (proto) {
                 IPPROTO_TCP => TCA_FLOWER_KEY_TCP_SRC,
                 IPPROTO_UDP => TCA_FLOWER_KEY_UDP_SRC,
                 IPPROTO_SCTP => TCA_FLOWER_KEY_SCTP_SRC,
-                else => null,
+                else => return error.InvalidFilter,
             };
-            if (attr_type) |t| try w.put(t, &nl.uint16AttrBE(f.src_port));
+            try w.put(attr_type, &nl.uint16AttrBE(f.src_port));
         }
         if (f.dest_port != 0) {
-            const attr_type: ?u16 = switch (proto) {
+            const attr_type: u16 = switch (proto) {
                 IPPROTO_TCP => TCA_FLOWER_KEY_TCP_DST,
                 IPPROTO_UDP => TCA_FLOWER_KEY_UDP_DST,
                 IPPROTO_SCTP => TCA_FLOWER_KEY_SCTP_DST,
-                else => null,
+                else => return error.InvalidFilter,
             };
-            if (attr_type) |t| try w.put(t, &nl.uint16AttrBE(f.dest_port));
+            try w.put(attr_type, &nl.uint16AttrBE(f.dest_port));
         }
     }
-    if (f.src_port_range_min != 0 and f.src_port_range_max != 0) {
+    if (f.src_port_range_min != 0 or f.src_port_range_max != 0) {
         try w.put(TCA_FLOWER_KEY_PORT_SRC_MIN, &nl.uint16AttrBE(f.src_port_range_min));
         try w.put(TCA_FLOWER_KEY_PORT_SRC_MAX, &nl.uint16AttrBE(f.src_port_range_max));
     }
-    if (f.dst_port_range_min != 0 and f.dst_port_range_max != 0) {
+    if (f.dst_port_range_min != 0 or f.dst_port_range_max != 0) {
         try w.put(TCA_FLOWER_KEY_PORT_DST_MIN, &nl.uint16AttrBE(f.dst_port_range_min));
         try w.put(TCA_FLOWER_KEY_PORT_DST_MAX, &nl.uint16AttrBE(f.dst_port_range_max));
     }
@@ -1301,7 +1315,7 @@ fn encodeFlower(w: AttrWriter, f: *const Flower, clock: *ClockSource) BuildError
     try w.put(TCA_FLOWER_FLAGS, &nl.uint32Attr(flags));
 
     const acts = try w.begin(TCA_FLOWER_ACT);
-    try encodeActions(w, f.actions.slice(), TCA_ACT_TAB, clock);
+    try encodeActionList(w, &f.actions, TCA_ACT_TAB, clock);
     w.end(acts);
 }
 
@@ -1327,18 +1341,24 @@ fn encodePolice(w: AttrWriter, attrs: *const ActionAttrs, p: *const PoliceAction
     police.rate.rate = p.rate;
     police.peakrate.rate = p.peak_rate;
 
+    // The kernel refuses rate tables with a cell log of 0, which is what a
+    // tiny MTU would derive.
+    const min_log = p.mtu != 0 and p.mtu <= 255;
+    const rcell_log = if (min_log and p.rcell_log < 0) 1 else p.rcell_log;
+    const pcell_log = if (min_log and p.pcell_log < 0) 1 else p.pcell_log;
+
     var rtab: [256]u32 = undefined;
     var ptab: [256]u32 = undefined;
     if (p.rate != 0) {
         police.rate.mpu = p.mpu;
         police.rate.overhead = p.overhead;
-        _ = calcRtable(clock.get(), &police.rate, &rtab, p.rcell_log, p.mtu, p.link_layer) catch return error.InvalidAction;
+        _ = calcRtable(clock.get(), &police.rate, &rtab, rcell_log, p.mtu, p.link_layer) catch return error.InvalidAction;
         police.burst = xmitTime(clock.get(), p.rate, p.burst);
     }
     if (p.peak_rate != 0) {
         police.peakrate.mpu = p.mpu;
         police.peakrate.overhead = p.overhead;
-        _ = calcRtable(clock.get(), &police.peakrate, &ptab, p.pcell_log, p.mtu, p.link_layer) catch return error.InvalidAction;
+        _ = calcRtable(clock.get(), &police.peakrate, &ptab, pcell_log, p.mtu, p.link_layer) catch return error.InvalidAction;
     }
 
     try w.putValue(TCA_POLICE_TBF, police);
@@ -1437,6 +1457,11 @@ fn encodePedit(w: AttrWriter, attrs: *const ActionAttrs, p: *const PeditAction) 
 // The union tags are the kernel's action kind names.
 fn actionKindName(kind: ActionKind) []const u8 {
     return @tagName(kind);
+}
+
+fn encodeActionList(w: AttrWriter, list: *const ActionList, first_index: u16, clock: *ClockSource) BuildError!void {
+    if (list.incomplete) return error.InvalidAction;
+    return encodeActions(w, list.slice(), first_index, clock);
 }
 
 // Write `actions` as consecutive entries of an action table, the first one
@@ -1567,9 +1592,9 @@ pub fn parseChainMsg(data: []const u8) ?ParsedChain {
 // Decode an RTM_NEWTFILTER payload (tcmsg followed by attributes). Returns
 // null for a message too short to hold the header and for entries that do
 // not describe a complete filter (such as u32 hash table nodes). Actions of
-// unknown kinds and actions beyond max_actions are dropped. A police action
-// reads the kernel clock from /proc/net/psched; use parseFilterMsgClock to
-// supply one instead.
+// unknown kinds and actions beyond max_actions are dropped, which
+// ActionList.incomplete records. A police action uses the scheduler clock (see
+// qdisc.clock); use parseFilterMsgClock to supply another.
 pub fn parseFilterMsg(data: []const u8) ?Filter {
     var clock = ClockSource{ .clock = null };
     return parseFilter(data, &clock);
@@ -1600,7 +1625,10 @@ fn parseFilter(data: []const u8, clock: *ClockSource) ?Filter {
 
     const kind_attr = findAttr(attrs, TCA_KIND) orelse return null;
     const kind = kind_attr[0 .. std.mem.indexOfScalar(u8, kind_attr, 0) orelse kind_attr.len];
-    const options = findAttr(attrs, TCA_OPTIONS) orelse return null;
+    // A fw filter with neither class nor actions is listed without options.
+    // So is the entry that stands for a whole priority, with a zero handle.
+    const options = findAttr(attrs, TCA_OPTIONS) orelse
+        if (msg.handle != 0 and std.mem.eql(u8, kind, "fw")) &.{} else return null;
 
     var filter = Filter{ .attrs = base, .kind = undefined };
     if (std.mem.eql(u8, kind, "u32")) {
@@ -1661,6 +1689,7 @@ fn parseU32(options: []const u8, clock: *ClockSource) ?U32 {
                     sel.keys_len += 1;
                     rest = rest[@sizeOf(TcU32Key)..];
                 }
+                sel.incomplete = sel.keys_len < hdr.nkeys;
                 f.sel = sel;
             },
             TCA_U32_ACT => {
@@ -1915,11 +1944,12 @@ const ParsedPedit = struct {
     keys_len: usize = 0,
     htypes: [max_pedit_keys]u16 = @splat(0),
     htypes_len: usize = 0,
-    // Set when the action has more keys than this library ever writes.
-    overflow: bool = false,
+    // Set when the action has more keys than this library ever writes, or
+    // adds to a field instead of setting it.
+    unsupported: bool = false,
 
     fn apply(self: *const ParsedPedit, action: *PeditAction) void {
-        if (self.overflow or self.keys_len == 0 or self.keys_len != self.htypes_len) return;
+        if (self.unsupported or self.keys_len == 0 or self.keys_len != self.htypes_len) return;
 
         var src_mac: [6]u8 = undefined;
         var dst_mac: [6]u8 = undefined;
@@ -2104,7 +2134,7 @@ fn parseActionOptions(action: *Action, options: []const u8, clock: *ClockSource)
                     const sel = parseParms(TcPeditSel, d, attrs) orelse continue;
                     var rest = d[@sizeOf(TcPeditSel)..];
                     pedit.keys_len = 0;
-                    pedit.overflow = sel.nkeys > max_pedit_keys;
+                    if (sel.nkeys > max_pedit_keys) pedit.unsupported = true;
                     while (pedit.keys_len < sel.nkeys and pedit.keys_len < max_pedit_keys and rest.len >= @sizeOf(TcPeditKey)) {
                         pedit.keys[pedit.keys_len] = nl.bytesAsValue(TcPeditKey, rest);
                         pedit.keys_len += 1;
@@ -2116,12 +2146,15 @@ fn parseActionOptions(action: *Action, options: []const u8, clock: *ClockSource)
                     var keys = nl.parseAttrs(d);
                     while (keys.next()) |key| {
                         if (pedit.htypes_len >= max_pedit_keys) {
-                            pedit.overflow = true;
+                            pedit.unsupported = true;
                             break;
                         }
                         var htype: u16 = 0;
                         if (findAttr(key.data, TCA_PEDIT_KEY_EX_HTYPE)) |value| {
                             if (value.len >= 2) htype = nl.readUint16(value);
+                        }
+                        if (findAttr(key.data, TCA_PEDIT_KEY_EX_CMD)) |value| {
+                            if (value.len >= 2 and nl.readUint16(value) != TCA_PEDIT_KEY_EX_CMD_SET) pedit.unsupported = true;
                         }
                         pedit.htypes[pedit.htypes_len] = htype;
                         pedit.htypes_len += 1;
@@ -2156,11 +2189,17 @@ fn parseActions(data: []const u8, clock: *ClockSource) ActionList {
     while (tables.next()) |table| {
         const kind_attr = findAttr(table.data, TCA_ACT_KIND) orelse continue;
         const name = kind_attr[0 .. std.mem.indexOfScalar(u8, kind_attr, 0) orelse kind_attr.len];
-        var action = Action{ .kind = parseActionKind(name) orelse continue };
+        var action = Action{ .kind = parseActionKind(name) orelse {
+            list.incomplete = true;
+            continue;
+        } };
 
         if (findAttr(table.data, TCA_ACT_OPTIONS)) |options| parseActionOptions(&action, options, clock);
         if (findAttr(table.data, TCA_ACT_STATS)) |stats| action.attrs.statistics = parseActionStats(stats);
-        list.append(action) catch break;
+        list.append(action) catch {
+            list.incomplete = true;
+            break;
+        };
     }
     return list;
 }

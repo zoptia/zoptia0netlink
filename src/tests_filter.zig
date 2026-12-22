@@ -2,6 +2,7 @@ const std = @import("std");
 const testing = std.testing;
 const linux = std.os.linux;
 const filter = @import("filter.zig");
+const qdisc = @import("qdisc.zig");
 const nl = @import("nl.zig");
 const link = @import("link.zig");
 const types = @import("types.zig");
@@ -215,12 +216,22 @@ test "parsePsched" {
     try testing.expect(filter.parsePsched("3e8 40 f4240") == null);
     try testing.expect(filter.parsePsched("3e8 zz f4240 3b9aca00") == null);
     try testing.expect(filter.parsePsched("3e8 0 f4240 3b9aca00") == null);
+    try testing.expect(filter.parsePsched("0 40 f4240 3b9aca00") == null);
+    try testing.expect(filter.parsePsched("3e8 40 0 3b9aca00") == null);
+
+    // Both modules share one clock.
+    qdisc.setClock(.{ .tick_in_usec = 2, .clock_factor = 4, .hz = 250 });
+    defer qdisc.resetClock();
+    try testing.expectEqual(filter.PschedClock{ .tick_in_usec = 2, .clock_factor = 4 }, filter.pschedClock());
 }
 
 test "xmitTime and xmitSize convert between bytes and ticks" {
     // 1600 bytes at 12500 B/s take 128 ms, which is 2,000,000 ticks.
     try testing.expectEqual(@as(u32, 2000000), filter.xmitTime(test_clock, 12500, 1600));
     try testing.expectEqual(@as(u32, 1600), filter.xmitSize(test_clock, 12500, 2000000));
+    // 1600 bytes at 40 Gbit/s take 5 ticks, less than a microsecond.
+    try testing.expectEqual(@as(u32, 5), filter.xmitTime(test_clock, 5000000000, 1600));
+    try testing.expectEqual(@as(u32, 1600), filter.xmitSize(test_clock, 5000000000, 5));
     // Results that do not fit saturate instead of overflowing.
     try testing.expectEqual(@as(u32, 0xffffffff), filter.xmitTime(test_clock, 1, 0xffffffff));
 }
@@ -412,6 +423,20 @@ test "u32 redir_index becomes a leading mirred action" {
     try testing.expectEqual(filter.U32Key{}, parsed.sel.?.getKeys()[0]);
 }
 
+test "a listed u32 redirect or mirror is not sent twice" {
+    var f = Filter{ .kind = .{ .u32 = .{} } };
+    try f.kind.u32.actions.append(Action{
+        .attrs = .{ .action = filter.TC_ACT_PIPE },
+        .kind = .{ .mirred = .{ .mirred_action = filter.TCA_EGRESS_MIRROR, .ifindex = 9 } },
+    });
+    // Decoding sets redir_index next to the action.
+    const listed = try roundTrip(&f);
+    try testing.expectEqual(@as(i32, 9), listed.kind.u32.redir_index);
+    const again = (try roundTrip(&listed)).kind.u32.actions;
+    try testing.expectEqual(@as(usize, 1), again.slice().len);
+    try testing.expectEqual(filter.TCA_EGRESS_MIRROR, again.items[0].kind.mirred.mirred_action);
+}
+
 test "u32 with the maximum number of keys; extra keys in a dump are dropped" {
     var sel = filter.U32Sel{};
     for (0..filter.max_u32_keys) |i| try sel.addKey(.{ .mask = 0xffffffff, .val = @intCast(i), .off = @intCast(i * 4) });
@@ -433,6 +458,9 @@ test "u32 with the maximum number of keys; extra keys in a dump are dropped" {
     const parsed = filter.parseFilterMsg(msg.bytes()).?.kind.u32.sel.?;
     try testing.expectEqual(@as(usize, 32), parsed.getKeys().len);
     try testing.expectEqual(@as(i32, 31), parsed.getKeys()[31].off);
+    // Sent back, it would match more than the original.
+    try testing.expect(parsed.incomplete);
+    try testing.expectError(error.InvalidFilter, build(&.{ .kind = .{ .u32 = .{ .sel = parsed } } }));
 
     // A key count larger than the attribute holds does not read past it.
     msg = .{};
@@ -482,6 +510,14 @@ test "u32 with a direct police" {
     // A police that cannot be encoded invalidates the filter.
     f.kind.u32.police.?.police.rcell_log = 40;
     try testing.expectError(error.InvalidFilter, build(&f));
+
+    // The kernel ignores actions next to a police, so they are refused.
+    f.kind.u32.police = .{ .police = .{ .rate = 12500, .burst = 1600 } };
+    f.kind.u32.redir_index = 4;
+    try testing.expectError(error.InvalidFilter, build(&f));
+    f.kind.u32.redir_index = 0;
+    try f.kind.u32.actions.append(Action.generic(filter.TC_ACT_SHOT));
+    try testing.expectError(error.InvalidFilter, build(&f));
 }
 
 // =============================================================================
@@ -498,7 +534,6 @@ test "fw filter attributes and round trip" {
             .police = .{ .police = .{ .rate = 12500, .peak_rate = 25000, .burst = 1600, .mtu = 1500, .av_rate = 1234, .not_exceed_action = filter.TC_POLICE_PIPE } },
         } },
     };
-    try f.kind.fw.actions.append(Action.redirect(4));
     var req = try build(&f);
 
     const hdr = nl.bytesAsValue(nl.TcMsg, payload(&req));
@@ -517,8 +552,14 @@ test "fw filter attributes and round trip" {
     try testing.expectEqualSlices(u8, &nl.uint32Attr(1234), findAttr(police, filter.TCA_POLICE_AVRATE).?);
     try testing.expectEqualSlices(u8, &nl.uint32Attr(3), findAttr(police, filter.TCA_POLICE_RESULT).?);
 
-    _ = try actionOptions(findAttr(opts, filter.TCA_FW_ACT).?, 1, "mirred");
+    try testing.expectEqualDeep(f, try roundTrip(&f));
 
+    // The kernel ignores actions next to a police, so they are refused.
+    try f.kind.fw.actions.append(Action.redirect(4));
+    try testing.expectError(error.InvalidFilter, build(&f));
+    f.kind.fw.police = null;
+    req = try build(&f);
+    _ = try actionOptions(findAttr(options(&req), filter.TCA_FW_ACT).?, 1, "mirred");
     try testing.expectEqualDeep(f, try roundTrip(&f));
 
     // Unset fields send nothing but the (empty) action table.
@@ -532,6 +573,20 @@ test "fw filter attributes and round trip" {
     try testing.expectError(error.InvalidFilter, build(&f));
     f.kind.fw.in_dev = try filter.Name.init("fifteen_chars__");
     _ = try build(&f);
+}
+
+test "a fw filter listed without options is kept" {
+    var msg = Msg{};
+    msg.filterHeader("fw");
+    const f = filter.parseFilterMsg(msg.bytes()) orelse return error.FilterMissing;
+    try testing.expectEqual(@as(u32, 0x800), f.attrs.handle);
+    try testing.expectEqualDeep(filter.Fw{}, f.kind.fw);
+
+    // The entry of the priority itself has no handle.
+    var hdr = nl.bytesAsValue(nl.TcMsg, msg.bytes());
+    hdr.handle = 0;
+    @memcpy(msg.buf[0..@sizeOf(nl.TcMsg)], std.mem.asBytes(&hdr));
+    try testing.expect(filter.parseFilterMsg(msg.bytes()) == null);
 }
 
 test "matchall filter attributes and round trip" {
@@ -807,22 +862,32 @@ test "flower ports follow the IP protocol" {
         try testing.expectEqualDeep(f, try roundTrip(&f));
     }
 
-    // ICMP has no ports; without a protocol no port is sent at all.
-    var f = flowerFilter(.{ .ip_proto = filter.IPPROTO_ICMP, .src_port = 1, .dest_port = 2 });
-    var req = try build(&f);
-    try testing.expectEqual(@as(usize, 3), countAttrs(options(&req)));
-    f = flowerFilter(.{ .src_port = 1, .dest_port = 2 });
-    req = try build(&f);
-    try testing.expectEqual(@as(usize, 2), countAttrs(options(&req)));
-    try testing.expectEqual(@as(?u8, null), (try roundTrip(&f)).kind.flower.ip_proto);
+    // Ports the kernel would ignore are refused: ICMP has none, and without
+    // a protocol they mean nothing.
+    try testing.expectError(error.InvalidFilter, build(&flowerFilter(.{ .eth_type = filter.ETH_P_IP, .ip_proto = filter.IPPROTO_ICMP, .src_port = 1 })));
+    try testing.expectError(error.InvalidFilter, build(&flowerFilter(.{ .eth_type = filter.ETH_P_IP, .dest_port = 2 })));
+    try testing.expectError(error.InvalidFilter, build(&flowerFilter(.{ .eth_type = filter.ETH_P_IP, .dst_port_range_min = 1, .dst_port_range_max = 2 })));
 }
 
-test "flower port ranges need both ends; vlan id implies 802.1Q" {
+test "flower ip_proto needs an IP Ethernet type" {
+    // The kernel ignores ip_proto, and with it the ports, for anything else.
+    try testing.expectError(error.InvalidFilter, build(&flowerFilter(.{ .ip_proto = filter.IPPROTO_TCP })));
+    try testing.expectError(error.InvalidFilter, build(&flowerFilter(.{ .eth_type = 0x0806, .ip_proto = filter.IPPROTO_TCP })));
+    try testing.expectError(error.InvalidFilter, build(&flowerFilter(.{ .vlan_id = 5, .ip_proto = filter.IPPROTO_TCP })));
+
+    // Unset, it is taken from the protocol of the filter.
+    var f = flowerFilter(.{ .ip_proto = filter.IPPROTO_TCP, .dest_port = 80 });
+    f.attrs.protocol = filter.ETH_P_IPV6;
+    var req = try build(&f);
+    try testing.expectEqualSlices(u8, &.{ 0x86, 0xdd }, findAttr(options(&req), filter.TCA_FLOWER_KEY_ETH_TYPE).?);
+}
+
+test "flower port ranges; vlan id implies 802.1Q" {
     var f = flowerFilter(.{
+        .eth_type = filter.ETH_P_IP,
         .ip_proto = filter.IPPROTO_TCP,
         .src_port_range_min = 1000,
         .src_port_range_max = 2000,
-        .dst_port_range_min = 3000,
     });
     var req = try build(&f);
     var opts = options(&req);
@@ -831,20 +896,25 @@ test "flower port ranges need both ends; vlan id implies 802.1Q" {
     try testing.expect(findAttr(opts, filter.TCA_FLOWER_KEY_PORT_DST_MIN) == null);
     try testing.expect(findAttr(opts, filter.TCA_FLOWER_KEY_PORT_DST_MAX) == null);
 
+    // A range may start at port 0.
     f.kind.flower.dst_port_range_max = 4000;
     req = try build(&f);
     opts = options(&req);
-    try testing.expectEqualSlices(u8, &.{ 0x0b, 0xb8 }, findAttr(opts, filter.TCA_FLOWER_KEY_PORT_DST_MIN).?);
+    try testing.expectEqualSlices(u8, &.{ 0, 0 }, findAttr(opts, filter.TCA_FLOWER_KEY_PORT_DST_MIN).?);
     try testing.expectEqualSlices(u8, &.{ 0x0f, 0xa0 }, findAttr(opts, filter.TCA_FLOWER_KEY_PORT_DST_MAX).?);
     try testing.expectEqualDeep(f, try roundTrip(&f));
 
     f = flowerFilter(.{ .vlan_id = 100 });
     req = try build(&f);
-    // The VLAN id is in host byte order, unlike the ports.
+    // The VLAN id is in host byte order, unlike the ports. The kernel only
+    // looks at it for a VLAN Ethernet type.
     try testing.expectEqualSlices(u8, &nl.uint16Attr(100), findAttr(options(&req), filter.TCA_FLOWER_KEY_VLAN_ID).?);
+    try testing.expectEqualSlices(u8, &.{ 0x81, 0x00 }, findAttr(options(&req), filter.TCA_FLOWER_KEY_ETH_TYPE).?);
     const parsed = (try roundTrip(&f)).kind.flower;
     try testing.expectEqual(@as(u16, 100), parsed.vlan_id);
     try testing.expectEqual(filter.ETH_P_8021Q, parsed.eth_type);
+    try testing.expectError(error.InvalidFilter, build(&flowerFilter(.{ .vlan_id = 100, .eth_type = filter.ETH_P_IP })));
+    try testing.expectError(error.InvalidFilter, build(&flowerFilter(.{ .vlan_id = 4096 })));
 }
 
 test "flower with nothing set sends only flags and an empty action table" {
@@ -1017,6 +1087,12 @@ test "police action" {
     const idle_opts = try idle.opts("police");
     try testing.expectEqual(@as(usize, 1), countAttrs(idle_opts));
     try testing.expectEqual(@as(u32, 0), nl.bytesAsValue(filter.TcPolice, findAttr(idle_opts, filter.TCA_POLICE_TBF).?).burst);
+
+    // The kernel refuses a cell log of 0, which a small MTU would derive.
+    const small = try BuiltAction.init(Action.init(.{ .police = .{ .rate = 12500, .peak_rate = 25000, .burst = 1600, .mtu = 200 } }));
+    const small_tbf = nl.bytesAsValue(filter.TcPolice, findAttr(try small.opts("police"), filter.TCA_POLICE_TBF).?);
+    try testing.expectEqual(@as(u8, 1), small_tbf.rate.cell_log);
+    try testing.expectEqual(@as(u8, 1), small_tbf.peakrate.cell_log);
 
     action.kind.police.pcell_log = 99;
     try testing.expectError(error.InvalidAction, BuiltAction.init(action));
@@ -1246,6 +1322,20 @@ test "pedit dump with mismatched key lists decodes the common fields only" {
     try testing.expectEqualDeep(filter.PeditAction{}, action.kind.pedit);
 }
 
+test "pedit dump that adds to a field is not decoded as setting it" {
+    var f = try matchallWith(&.{Action.init(.{ .pedit = .{ .proto = filter.IPPROTO_TCP, .dst_port = 1 } })});
+    var req = try build(&f);
+    // Turn the only key's command into TCA_PEDIT_KEY_EX_CMD_ADD.
+    const table = findAttr(options(&req), filter.TCA_MATCHALL_ACT).?;
+    const keys_ex = findAttr(try actionOptions(table, 1, "pedit"), filter.TCA_PEDIT_KEYS_EX).?;
+    const cmd = findAttr(findAttr(keys_ex, filter.TCA_PEDIT_KEY_EX).?, filter.TCA_PEDIT_KEY_EX_CMD).?;
+    const off = @intFromPtr(cmd.ptr) - @intFromPtr(&req.data_buf);
+    std.mem.writeInt(u16, req.data_buf[off..][0..2], filter.TCA_PEDIT_KEY_EX_CMD_ADD, native_endian);
+
+    f = filter.parseFilterMsg(payload(&req)).?;
+    try testing.expectEqualDeep(filter.PeditAction{}, f.kind.matchall.actions.items[0].kind.pedit);
+}
+
 test "sample action" {
     const action = Action.init(.{ .sample = .{ .group = 7, .rate = 100, .trunc_size = 200 } });
     var built = try BuiltAction.init(action);
@@ -1306,6 +1396,9 @@ test "action statistics and timestamps decode; unknown actions are skipped" {
 
     const actions = filter.parseFilterMsg(msg.bytes()).?.kind.matchall.actions;
     try testing.expectEqual(@as(usize, 1), actions.slice().len);
+    // Without the action that was skipped it would be a different filter.
+    try testing.expect(actions.incomplete);
+    try testing.expectError(error.InvalidAction, build(&.{ .kind = .{ .matchall = .{ .actions = actions } } }));
     const action = actions.items[0];
     try testing.expectEqual(filter.TC_ACT_SHOT, action.attrs.action);
     try testing.expectEqual(@as(i32, 1), action.attrs.bindcnt);
@@ -1376,6 +1469,8 @@ test "a dump with more actions than fit keeps the first max_actions" {
 
     const actions = filter.parseFilterMsg(msg.bytes()).?.kind.matchall.actions;
     try testing.expectEqual(@as(usize, filter.max_actions), actions.slice().len);
+    try testing.expect(actions.incomplete);
+    try testing.expectError(error.InvalidAction, build(&.{ .kind = .{ .matchall = .{ .actions = actions } } }));
     try testing.expectEqual(@as(u32, 1), actions.items[0].attrs.index);
     try testing.expectEqual(@as(u32, filter.max_actions), actions.items[filter.max_actions - 1].attrs.index);
 }
@@ -1399,17 +1494,24 @@ test "a request that outgrows the buffer fails and leaves the request untouched"
     try testing.expectEqualDeep(full, try roundTrip(&full));
 }
 
-test "delete requests carry the same encoding as add requests" {
-    const f = Filter{
-        .attrs = .{ .link_index = 3, .handle = 0x80000800, .parent = ingress_parent, .priority = 1, .protocol = filter.ETH_P_IP },
+test "delete requests identify the filter without its options" {
+    var f = Filter{
+        .attrs = .{ .link_index = 3, .handle = 0x80000800, .parent = ingress_parent, .priority = 1, .protocol = filter.ETH_P_IP, .chain = 7 },
         .kind = .{ .u32 = .{} },
     };
-    var add = try build(&f);
+    const add = try build(&f);
+    // The program of a listed bpf action is not known as a descriptor, so
+    // this filter cannot be added; it can be deleted.
+    try f.kind.u32.actions.append(Action.init(.{ .bpf = .{} }));
+    try testing.expectError(error.InvalidAction, build(&f));
     var del = nl.NetlinkRequest.init(nl.RTM_DELTFILTER, nl.NLM_F_ACK);
-    try filter.buildFilterRequestClock(&del, &f, test_clock);
-    try testing.expectEqualSlices(u8, payload(&add), payload(&del));
-    try testing.expectEqual(nl.RTM_DELTFILTER, del.hdr.type_);
-    try testing.expectEqual(nl.NLM_F_REQUEST | nl.NLM_F_ACK, del.hdr.flags);
+    try filter.buildFilterDelRequest(&del, &f);
+
+    try testing.expectEqualSlices(u8, payload(&add)[0..del.data_len], payload(&del));
+    const attrs = payload(&del)[@sizeOf(nl.TcMsg)..];
+    try testing.expectEqual(@as(usize, 2), countAttrs(attrs));
+    try testing.expectEqualSlices(u8, "u32\x00", findAttr(attrs, filter.TCA_KIND).?);
+    try testing.expectEqualSlices(u8, &nl.uint32Attr(7), findAttr(attrs, filter.TCA_CHAIN).?);
 }
 
 // =============================================================================
@@ -1497,14 +1599,14 @@ const Fixture = struct {
     index: i32,
     redir: i32,
 
-    fn init(comptime tag: []const u8, qdisc: []const u8) !Fixture {
+    fn init(comptime tag: []const u8, qdisc_kind: []const u8) !Fixture {
         var sock = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
         errdefer sock.close();
         const index = try addDummy(&sock, "zt_f" ++ tag ++ "a");
         errdefer link.linkDel(&sock, index) catch {};
         const redir = try addDummy(&sock, "zt_f" ++ tag ++ "b");
         errdefer link.linkDel(&sock, redir) catch {};
-        try addQdisc(&sock, index, qdisc);
+        try addQdisc(&sock, index, qdisc_kind);
         return .{ .sock = sock, .index = index, .redir = redir };
     }
 
@@ -2128,4 +2230,117 @@ test "integration: filter in a chain, reached by a goto action" {
     try filter.filterDel(&fx.sock, &jump);
     try filter.filterDel(&fx.sock, &in_chain);
     try fx.expectCount(0);
+}
+
+test "integration: a listed u32 mirror can be added again" {
+    if (std.os.linux.getuid() != 0) return error.SkipZigTest;
+    var fx = try Fixture.init("20", "ingress");
+    defer fx.deinit();
+
+    var f = Filter{ .attrs = fx.attrs(1, filter.ETH_P_ALL), .kind = .{ .u32 = .{} } };
+    try f.kind.u32.actions.append(Action{
+        .attrs = .{ .action = filter.TC_ACT_PIPE },
+        .kind = .{ .mirred = .{ .mirred_action = filter.TCA_EGRESS_MIRROR, .ifindex = fx.redir } },
+    });
+    try addFilter(&fx.sock, &f);
+    const filters = try fx.list();
+    defer testing.allocator.free(filters);
+    try testing.expectEqual(@as(usize, 1), filters.len);
+    try filter.filterDel(&fx.sock, &filters[0]);
+    try filter.filterAdd(&fx.sock, &filters[0]);
+
+    const again = try fx.list();
+    defer testing.allocator.free(again);
+    try testing.expectEqual(@as(usize, 1), again.len);
+    const actions = again[0].kind.u32.actions.slice();
+    try testing.expectEqual(@as(usize, 1), actions.len);
+    try testing.expectEqual(filter.TCA_EGRESS_MIRROR, actions[0].kind.mirred.mirred_action);
+}
+
+test "integration: a listed filter with a bpf action can be deleted" {
+    if (std.os.linux.getuid() != 0) return error.SkipZigTest;
+    var fx = try Fixture.init("21", "ingress");
+    defer fx.deinit();
+    const fd = try loadBpfProgram(BPF_PROG_TYPE_SCHED_ACT);
+    defer _ = linux.close(fd);
+
+    var f = Filter{ .attrs = fx.attrs(1, filter.ETH_P_ALL), .kind = .{ .matchall = .{} } };
+    try f.kind.matchall.actions.append(Action.init(.{ .bpf = .{ .fd = fd, .name = try filter.Name.init("act") } }));
+    try addFilter(&fx.sock, &f);
+    const filters = try fx.list();
+    defer testing.allocator.free(filters);
+    try testing.expectEqual(@as(usize, 1), filters.len);
+    try filter.filterDel(&fx.sock, &filters[0]);
+    try fx.expectCount(0);
+}
+
+test "integration: a fw filter with neither class nor actions is listed" {
+    if (std.os.linux.getuid() != 0) return error.SkipZigTest;
+    var fx = try Fixture.init("22", "ingress");
+    defer fx.deinit();
+
+    var f = Filter{ .attrs = fx.attrs(1, filter.ETH_P_IP), .kind = .{ .fw = .{} } };
+    f.attrs.handle = 10;
+    try addFilter(&fx.sock, &f);
+    const filters = try fx.list();
+    defer testing.allocator.free(filters);
+    try testing.expectEqual(@as(usize, 1), filters.len);
+    try testing.expectEqual(@as(u32, 10), filters[0].attrs.handle);
+    try testing.expect(filters[0].kind == .fw);
+}
+
+test "integration: police with a small MTU" {
+    if (std.os.linux.getuid() != 0) return error.SkipZigTest;
+    var fx = try Fixture.init("23", "ingress");
+    defer fx.deinit();
+    const listed = try fx.u32ActionRoundTrip(Action.init(.{ .police = .{ .rate = 125000, .peak_rate = 250000, .burst = 12800, .mtu = 200, .exceed_action = filter.TC_POLICE_SHOT } }));
+    try testing.expectEqual(@as(u32, 200), listed.kind.police.mtu);
+    try testing.expectEqual(@as(u32, 12800), listed.kind.police.burst);
+}
+
+test "integration: flower takes the Ethernet type its matches need" {
+    if (std.os.linux.getuid() != 0) return error.SkipZigTest;
+    var fx = try Fixture.init("24", "ingress");
+    defer fx.deinit();
+
+    const ports = Filter{
+        .attrs = fx.attrs(1, filter.ETH_P_IP),
+        .kind = .{ .flower = .{ .ip_proto = filter.IPPROTO_TCP, .dest_port = 80 } },
+    };
+    try addFilter(&fx.sock, &ports);
+    const vlan = Filter{
+        .attrs = fx.attrs(2, filter.ETH_P_ALL),
+        .kind = .{ .flower = .{ .vlan_id = 100 } },
+    };
+    try addFilter(&fx.sock, &vlan);
+
+    const filters = try fx.list();
+    defer testing.allocator.free(filters);
+    try testing.expectEqual(@as(usize, 2), filters.len);
+    try testing.expectEqual(@as(?u8, filter.IPPROTO_TCP), filters[0].kind.flower.ip_proto);
+    try testing.expectEqual(@as(u16, 80), filters[0].kind.flower.dest_port);
+    try testing.expectEqual(@as(u16, 100), filters[1].kind.flower.vlan_id);
+}
+
+test "integration: an action index attaches the existing action" {
+    if (std.os.linux.getuid() != 0) return error.SkipZigTest;
+    var fx = try Fixture.init("25", "ingress");
+    defer fx.deinit();
+
+    var f = Filter{ .attrs = fx.attrs(1, filter.ETH_P_ALL), .kind = .{ .matchall = .{} } };
+    try f.kind.matchall.actions.append(Action.generic(filter.TC_ACT_SHOT));
+    try addFilter(&fx.sock, &f);
+    const filters = try fx.list();
+    defer testing.allocator.free(filters);
+
+    // The verdict asked for here is ignored, as documented.
+    f.attrs.priority = 2;
+    f.kind.matchall.actions.items[0].attrs.index = filters[0].kind.matchall.actions.items[0].attrs.index;
+    f.kind.matchall.actions.items[0].attrs.action = filter.TC_ACT_OK;
+    try filter.filterAdd(&fx.sock, &f);
+    const both = try fx.list();
+    defer testing.allocator.free(both);
+    try testing.expectEqual(@as(usize, 2), both.len);
+    try testing.expectEqual(filter.TC_ACT_SHOT, both[1].kind.matchall.actions.items[0].attrs.action);
+    try testing.expectEqual(@as(i32, 2), both[1].kind.matchall.actions.items[0].attrs.bindcnt);
 }

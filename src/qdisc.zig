@@ -401,7 +401,9 @@ pub const Clock = struct {
     }
 
     pub fn tickToTime(self: Clock, tick: u32) u32 {
-        return floatToU32(@as(f64, @floatFromInt(tick)) / self.tick_in_usec);
+        // timeToTick drops a fraction of a tick, so round to the nearest
+        // microsecond to get the original time back.
+        return floatToU32(@round(@as(f64, @floatFromInt(tick)) / self.tick_in_usec));
     }
 
     pub fn timeToKtime(self: Clock, time_usec: u32) u32 {
@@ -420,19 +422,25 @@ pub const Clock = struct {
     // Microseconds a packet can wait in a tbf with the given settings.
     pub fn latency(self: Clock, rate: u64, limit: u32, buffer: u32) f64 {
         const queue_time = TIME_UNITS_PER_SEC * (@as(f64, @floatFromInt(limit)) / @as(f64, @floatFromInt(rate)));
-        return queue_time - @as(f64, @floatFromInt(self.tickToTime(buffer)));
+        return queue_time - @as(f64, @floatFromInt(buffer)) / self.tick_in_usec;
     }
 
-    // Ticks needed to send `size` bytes at `rate` bytes per second.
+    // Ticks needed to send `size` bytes at `rate` bytes per second, rounded
+    // up so that a bucket of that many ticks always holds `size` bytes.
     pub fn xmitTime(self: Clock, rate: u64, size: u32) u32 {
-        const usec = TIME_UNITS_PER_SEC * (@as(f64, @floatFromInt(size)) / @as(f64, @floatFromInt(rate)));
-        return self.timeToTick(floatToU32(usec));
+        if (size == 0) return 0;
+        const ticks_per_sec = TIME_UNITS_PER_SEC * self.tick_in_usec;
+        return floatToU32(@ceil(@as(f64, @floatFromInt(size)) * ticks_per_sec / @as(f64, @floatFromInt(rate))));
     }
 
-    // Bytes sent in `ticks` at `rate` bytes per second.
+    // Whole bytes sent in `ticks` at `rate` bytes per second.
     pub fn xmitSize(self: Clock, rate: u64, ticks: u32) u32 {
-        const usec: f64 = @floatFromInt(self.tickToTime(ticks));
-        return floatToU32(@as(f64, @floatFromInt(rate)) * usec / TIME_UNITS_PER_SEC);
+        return floatToU32(self.xmitBytes(rate, ticks));
+    }
+
+    fn xmitBytes(self: Clock, rate: u64, ticks: u32) f64 {
+        const ticks_per_sec = TIME_UNITS_PER_SEC * self.tick_in_usec;
+        return @as(f64, @floatFromInt(rate)) * @as(f64, @floatFromInt(ticks)) / ticks_per_sec;
     }
 };
 
@@ -452,10 +460,12 @@ pub fn parsePsched(text: []const u8) ?Clock {
         const word = iter.next() orelse return null;
         val.* = std.fmt.parseInt(u32, word, 16) catch return null;
     }
-    if (vals[1] == 0) return null;
+    // A zero here would make every conversion divide by zero.
+    if (vals[1] == 0 or vals[2] == 0) return null;
     // Kernels with a nanosecond clock report t2us/us2t that only make sense
     // as a ratio of one.
     if (vals[2] == 1000000000) vals[0] = vals[1];
+    if (vals[0] == 0) return null;
 
     const clock_factor = @as(f64, @floatFromInt(vals[2])) / TIME_UNITS_PER_SEC;
     return .{
@@ -496,42 +506,40 @@ var cached_clock: Clock = Clock.default;
 // cached. If the file cannot be read, Clock.default is returned and the read
 // is retried on the next call.
 pub fn clock() Clock {
-    while (true) {
-        switch (clock_state.load(.acquire)) {
-            clock_ready => return cached_clock,
-            clock_unset => {
-                if (clock_state.cmpxchgStrong(clock_unset, clock_busy, .acquire, .monotonic) != null) continue;
-                if (readPsched()) |c| {
-                    cached_clock = c;
-                    clock_state.store(clock_ready, .release);
-                    return c;
-                }
-                clock_state.store(clock_unset, .release);
-                return Clock.default;
-            },
-            else => std.atomic.spinLoopHint(),
-        }
+    if (lockClock() == clock_ready) {
+        const c = cached_clock;
+        clock_state.store(clock_ready, .release);
+        return c;
     }
+    if (readPsched()) |c| {
+        cached_clock = c;
+        clock_state.store(clock_ready, .release);
+        return c;
+    }
+    clock_state.store(clock_unset, .release);
+    return Clock.default;
 }
 
 // Replace the cached clock, e.g. to get reproducible conversions in tests.
 pub fn setClock(c: Clock) void {
-    lockClock();
+    _ = lockClock();
     cached_clock = c;
     clock_state.store(clock_ready, .release);
 }
 
 // Forget the cached clock so the next use reads /proc/net/psched again.
 pub fn resetClock() void {
-    lockClock();
+    _ = lockClock();
     clock_state.store(clock_unset, .release);
 }
 
-fn lockClock() void {
+// Take exclusive access to cached_clock and return the state it was in.
+// Storing clock_unset or clock_ready releases it.
+fn lockClock() u8 {
     while (true) {
-        const state = clock_state.load(.acquire);
+        const state = clock_state.load(.monotonic);
         if (state != clock_busy and
-            clock_state.cmpxchgStrong(state, clock_busy, .acquire, .monotonic) == null) return;
+            clock_state.cmpxchgStrong(state, clock_busy, .acquire, .monotonic) == null) return state;
         std.atomic.spinLoopHint();
     }
 }
@@ -620,7 +628,8 @@ pub fn calcRtable(c: Clock, rate: *TcRateSpec, rtab: *[RTAB_ENTRIES]u32, cell_lo
         break :blk l;
     };
     for (rtab, 0..) |*entry, i| {
-        const size = std.math.shl(u32, @as(u32, @intCast(i + 1)), log);
+        // Sizes of 4 GiB and above saturate.
+        const size = std.math.lossyCast(u32, std.math.shl(u64, i + 1, @min(log, 32)));
         entry.* = c.xmitTime(rate.rate, adjustSize(size, rate.mpu, linklayer));
     }
     rate.cell_align = -1;
@@ -744,6 +753,7 @@ pub const Tbf = struct {
     limit: u32 = 0,
     buffer: u32 = 0,
     peakrate: u64 = 0,
+    // Bucket size of the peak rate in bytes; needed with a peakrate.
     minburst: u32 = 0,
 };
 
@@ -782,7 +792,8 @@ pub const NetemQdiscAttrs = struct {
 pub const Netem = struct {
     latency: u32 = 0,
     delay_corr: u32 = 0,
-    limit: u32 = 0,
+    // Queue length in packets. The kernel drops every packet if it is 0.
+    limit: u32 = 1000,
     loss: u32 = 0,
     loss_corr: u32 = 0,
     gap: u32 = 0,
@@ -798,11 +809,10 @@ pub const Netem = struct {
     pub fn fromAttrs(c: Clock, nattrs: NetemQdiscAttrs) Netem {
         const loss = percentageToU32(nattrs.loss);
         const duplicate = percentageToU32(nattrs.duplicate);
-        const latency_ticks = c.timeToTick(nattrs.latency);
         const reorder_prob = percentageToU32(nattrs.reorder_prob);
 
         return .{
-            .latency = latency_ticks,
+            .latency = c.timeToTick(nattrs.latency),
             // A delay correlation needs both a delay and a jitter.
             .delay_corr = if (nattrs.latency > 0 and nattrs.jitter > 0) percentageToU32(nattrs.delay_corr) else 0,
             .limit = if (nattrs.limit != 0) nattrs.limit else 1000,
@@ -812,8 +822,7 @@ pub const Netem = struct {
             .gap = if (reorder_prob > 0 and nattrs.gap == 0) 1 else nattrs.gap,
             .duplicate = duplicate,
             .duplicate_corr = if (duplicate > 0) percentageToU32(nattrs.duplicate_corr) else 0,
-            // As upstream: the jitter is only converted when there is a delay.
-            .jitter = if (latency_ticks > 0) c.timeToTick(nattrs.jitter) else nattrs.jitter,
+            .jitter = c.timeToTick(nattrs.jitter),
             .reorder_prob = reorder_prob,
             .reorder_corr = percentageToU32(nattrs.reorder_corr),
             .corrupt_prob = percentageToU32(nattrs.corrupt_prob),
@@ -876,6 +885,8 @@ pub const FqCodel = struct {
     limit: u32 = 0,
     interval: u32 = 0,
     ecn: u32 = 1,
+    // Fixed when the qdisc is added: the kernel refuses a qdiscChange that
+    // carries it, so set it back to 0 in a qdisc taken from qdiscList.
     flows: u32 = 0,
     quantum: u32 = 0,
     ce_threshold: u32 = 0,
@@ -1095,7 +1106,9 @@ pub fn qdiscReplace(sock: *nl.NetlinkSocket, qdisc: *const Qdisc) TcError!void {
 }
 
 // qdiscChange changes the settings of an existing qdisc in place. The parent
-// and handle must be those of the existing qdisc.
+// and handle must be those of the existing qdisc. Settings that are only sent
+// when nonzero (such as the netem rate, correlations and corruption, and the
+// fq and fq_codel limits) keep their current value when they are 0.
 // Equivalent to: `tc qdisc change $qdisc`
 pub fn qdiscChange(sock: *nl.NetlinkSocket, qdisc: *const Qdisc) TcError!void {
     var req = nl.NetlinkRequest.init(nl.RTM_NEWQDISC, nl.NLM_F_ACK);
@@ -1663,6 +1676,8 @@ fn parseTbf(options: []const u8) Tbf {
     var tbf = Tbf{};
     var rate64: ?u64 = null;
     var prate64: ?u64 = null;
+    var minburst: ?u32 = null;
+    var peak_ticks: u32 = 0;
     var iter = nl.parseAttrs(options);
     while (iter.next()) |attr| {
         switch (attr.type_) {
@@ -1672,15 +1687,23 @@ fn parseTbf(options: []const u8) Tbf {
                 tbf.peakrate = opt.peakrate.rate;
                 tbf.limit = opt.limit;
                 tbf.buffer = opt.buffer;
+                peak_ticks = opt.mtu;
             },
             TCA_TBF_RATE64 => rate64 = readU64(attr.data),
             TCA_TBF_PRATE64 => prate64 = readU64(attr.data),
-            TCA_TBF_PBURST => tbf.minburst = readU32(attr.data) orelse continue,
+            TCA_TBF_PBURST => minburst = readU32(attr.data),
             else => {},
         }
     }
     if (rate64) |r| tbf.rate = r;
     if (prate64) |r| tbf.peakrate = r;
+    // The kernel reports the peak bucket only as a time, rounded down to
+    // whole ticks.
+    if (minburst) |size| {
+        tbf.minburst = size;
+    } else if (tbf.peakrate > 0 and peak_ticks > 0) {
+        tbf.minburst = floatToU32(@ceil(clock().xmitBytes(tbf.peakrate, peak_ticks)));
+    }
     return tbf;
 }
 
@@ -1705,7 +1728,7 @@ fn parseHtb(options: []const u8) Htb {
 }
 
 fn parseNetem(options: []const u8) Netem {
-    const qopt = readStruct(TcNetemQopt, options, @sizeOf(TcNetemQopt)) orelse return .{};
+    const qopt = readStruct(TcNetemQopt, options, @sizeOf(TcNetemQopt)) orelse return .{ .limit = 0 };
     var netem = Netem{
         .latency = qopt.latency,
         .limit = qopt.limit,

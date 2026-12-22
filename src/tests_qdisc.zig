@@ -123,8 +123,8 @@ test "kernel struct sizes for traffic control" {
     try testing.expectEqual(@as(usize, 20), @sizeOf(qdisc.TcSfqQopt));
     try testing.expectEqual(@as(usize, 24), @sizeOf(qdisc.TcSfqRedStats));
     try testing.expectEqual(@as(usize, 72), @sizeOf(qdisc.TcSfqQoptV1));
-    try testing.expectEqual(@as(usize, 40), @sizeOf(qdisc.TcStats));
-    try testing.expectEqual(@as(usize, 16), @sizeOf(qdisc.GnetStatsBasic));
+    try testing.expectEqual(std.mem.alignForward(usize, 36, @alignOf(u64)), @sizeOf(qdisc.TcStats));
+    try testing.expectEqual(std.mem.alignForward(usize, 12, @alignOf(u64)), @sizeOf(qdisc.GnetStatsBasic));
     try testing.expectEqual(@as(usize, 8), @sizeOf(qdisc.GnetStatsRateEst));
     try testing.expectEqual(@as(usize, 20), @sizeOf(qdisc.GnetStatsQueue));
 }
@@ -235,33 +235,80 @@ test "parsePsched reads the four hexadecimal words" {
     try testing.expect(qdisc.parsePsched("000003e8 00000040 000f4240") == null);
     try testing.expect(qdisc.parsePsched("000003e8 zz 000f4240 3b9aca00") == null);
     try testing.expect(qdisc.parsePsched("000003e8 00000000 000f4240 3b9aca00") == null);
+    // A zero would end up in a division.
+    try testing.expect(qdisc.parsePsched("00000000 00000040 000f4240 3b9aca00") == null);
+    try testing.expect(qdisc.parsePsched("000003e8 00000040 00000000 3b9aca00") == null);
     try testing.expect(qdisc.parsePsched("1000003e8 00000040 000f4240 3b9aca00") == null);
 }
 
-test "clock conversions truncate and saturate" {
+test "clock conversions round and saturate" {
     const c = test_clock;
     try testing.expectEqual(@as(u32, 78125), c.timeToTick(5000));
     try testing.expectEqual(@as(u32, 5000), c.tickToTime(78125));
     try testing.expectEqual(@as(u32, 15), c.timeToTick(1));
-    try testing.expectEqual(@as(u32, 0), c.tickToTime(15));
+    // The fraction of a tick lost above does not change the time read back.
+    for (0..2000) |usec| try testing.expectEqual(@as(u32, @intCast(usec)), c.tickToTime(c.timeToTick(@intCast(usec))));
     try testing.expectEqual(@as(u32, 0), c.timeToTick(0));
     // 2^32 microseconds do not fit in 32 bits of ticks.
     try testing.expectEqual(@as(u32, max_u32), c.timeToTick(max_u32));
-    try testing.expectEqual(@as(u32, 274877906), c.tickToTime(max_u32));
+    try testing.expectEqual(@as(u32, 274877907), c.tickToTime(max_u32));
     try testing.expectEqual(@as(u32, 1234), c.timeToKtime(1234));
     try testing.expectEqual(@as(u32, 1234), c.ktimeToTime(1234));
 
-    // 1600 bytes at 154250 B/s take 10372 us.
-    try testing.expectEqual(@as(u32, 162062), c.xmitTime(154250, 1600));
+    // 1600 bytes at 154250 B/s take 10372.77 us or 162074.6 ticks.
+    try testing.expectEqual(@as(u32, 162075), c.xmitTime(154250, 1600));
     // A zero rate takes forever.
     try testing.expectEqual(@as(u32, max_u32), c.xmitTime(0, 1600));
     try testing.expectEqual(@as(u32, 0), c.xmitTime(154250, 0));
-    // 162062 ticks are 10371 us, in which 1599 bytes go out.
-    try testing.expectEqual(@as(u32, 1599), c.xmitSize(154250, 162062));
-    try testing.expectEqual(@as(u32, 1599), c.burst(154250, 162062));
+    try testing.expectEqual(@as(u32, 0), c.xmitTime(0, 0));
+    try testing.expectEqual(@as(u32, 1600), c.xmitSize(154250, 162075));
+    try testing.expectEqual(@as(u32, 1600), c.burst(154250, 162075));
     try testing.expectEqual(@as(u32, max_u32), c.xmitSize(std.math.maxInt(u64), max_u32));
     // 1 MB queued at 1 MB/s is one second, minus a 1000 us bucket.
     try testing.expectEqual(@as(f64, 999000), c.latency(1000000, 1000000, 15625));
+}
+
+test "bursts survive high rates" {
+    const c = test_clock;
+    // At 100 Gbit/s an MTU takes a fraction of a microsecond. The bucket must
+    // still hold it, and converting back and forth must be stable.
+    for ([_]u64{ 1, 154250, 125000000, 1250000000, 12500000000, 50000000000 }) |rate| {
+        for ([_]u32{ 64, 1514, 1600, 9000, 65536 }) |size| {
+            const ticks = c.xmitTime(rate, size);
+            try testing.expect(ticks > 0);
+            if (ticks == max_u32) continue;
+            const back = c.xmitSize(rate, ticks);
+            try testing.expect(back >= size);
+            // One tick is 64 ns.
+            try testing.expect(back - size <= rate / 15625000 + 1);
+            try testing.expectEqual(ticks, c.xmitTime(rate, back));
+        }
+    }
+    const htb = qdisc.HtbClass.fromAttrs(c, .{ .rate = 100_000_000_000 });
+    try testing.expect(c.xmitSize(htb.rate, htb.buffer) >= 1600);
+    try testing.expect(c.xmitSize(htb.ceil, htb.cbuffer) >= 1600);
+}
+
+test "the global clock is never seen half written" {
+    const a = qdisc.Clock{ .tick_in_usec = 1, .clock_factor = 1, .hz = 1 };
+    const b = qdisc.Clock{ .tick_in_usec = 2, .clock_factor = 2, .hz = 2 };
+    qdisc.setClock(a);
+    defer qdisc.resetClock();
+    const Writer = struct {
+        fn run(done: *std.atomic.Value(bool)) void {
+            for (0..200000) |i| qdisc.setClock(if (i % 2 == 0) b else a);
+            done.store(true, .release);
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    var torn: usize = 0;
+    const thread = try std.Thread.spawn(.{}, Writer.run, .{&done});
+    while (!done.load(.acquire)) {
+        const c = qdisc.clock();
+        if (c.tick_in_usec != c.clock_factor or c.clock_factor != c.hz) torn += 1;
+    }
+    thread.join();
+    try testing.expectEqual(@as(usize, 0), torn);
 }
 
 test "the global clock can be overridden and reset" {
@@ -302,9 +349,9 @@ test "calcRtable fills the table and the rate spec" {
     try testing.expectEqual(@as(u8, 3), spec.cell_log);
     try testing.expectEqual(@as(i16, -1), spec.cell_align);
     try testing.expectEqual(qdisc.LINKLAYER_ETHERNET, spec.linklayer);
-    // 8 bytes take 51 us, 2048 bytes take 13277 us.
-    try testing.expectEqual(@as(u32, 796), rtab[0]);
-    try testing.expectEqual(@as(u32, 207453), rtab[255]);
+    // 8 bytes take 810.4 ticks, 2048 bytes take 207455.4.
+    try testing.expectEqual(@as(u32, 811), rtab[0]);
+    try testing.expectEqual(@as(u32, 207456), rtab[255]);
     for (rtab[0..255], rtab[1..]) |a, b| try testing.expect(a <= b);
 
     // MTU 0 means 2047, which also needs 8-byte cells; 255 fits as is.
@@ -320,6 +367,13 @@ test "calcRtable fills the table and the rate spec" {
     _ = qdisc.calcRtable(test_clock, &spec, &rtab, null, 1600, qdisc.LINKLAYER_ATM);
     try testing.expectEqual(test_clock.xmitTime(154250, 106), rtab[0]);
     try testing.expectEqual(qdisc.LINKLAYER_ATM, spec.linklayer);
+
+    // Sizes past 32 bits saturate instead of wrapping to a free packet.
+    spec = .{ .rate = max_u32 };
+    try testing.expectEqual(@as(u8, 24), qdisc.calcRtable(test_clock, &spec, &rtab, null, max_u32, qdisc.LINKLAYER_ETHERNET));
+    try testing.expect(rtab[255] >= rtab[254]);
+    _ = qdisc.calcRtable(test_clock, &spec, &rtab, 200, 0, qdisc.LINKLAYER_ETHERNET);
+    try testing.expectEqual(test_clock.xmitTime(max_u32, max_u32), rtab[0]);
 }
 
 test "rate tables serialize as 256 native words" {
@@ -380,8 +434,8 @@ test "netem attributes round trip between human and kernel units" {
 
     const human = netem.toAttrs();
     try testing.expectEqual(@as(u32, 5000), human.latency);
-    // 1300 us is 20312.5 ticks; the half tick is lost.
-    try testing.expectEqual(@as(u32, 1299), human.jitter);
+    // 1300 us is 20312.5 ticks; the lost half tick is less than 1 us.
+    try testing.expectEqual(nattrs.jitter, human.jitter);
     try testing.expectEqual(nattrs.limit, human.limit);
     try testing.expectEqual(nattrs.gap, human.gap);
     try testing.expectEqual(nattrs.rate64, human.rate64);
@@ -416,6 +470,14 @@ test "netem defaults and dependent fields" {
     try testing.expectEqual(@as(u32, 1), qdisc.Netem.fromAttrs(test_clock, .{ .reorder_prob = 25 }).gap);
     try testing.expectEqual(@as(u32, 5), qdisc.Netem.fromAttrs(test_clock, .{ .reorder_prob = 25, .gap = 5 }).gap);
     try testing.expectEqual(@as(u32, 0), qdisc.Netem.fromAttrs(test_clock, .{}).gap);
+
+    // A jitter is in microseconds with or without a delay.
+    const jitter_only = qdisc.Netem.fromAttrs(test_clock, .{ .jitter = 5000 });
+    try testing.expectEqual(@as(u32, 78125), jitter_only.jitter);
+    try testing.expectEqual(@as(u32, 5000), jitter_only.toAttrsWithClock(test_clock).jitter);
+
+    // A queue limit of 0 would drop every packet; it is not a default.
+    try testing.expectEqual(@as(u32, 1000), (qdisc.Netem{}).limit);
 
     // Percentages are clamped to 0..100.
     const clamped = qdisc.Netem.fromAttrs(test_clock, .{ .loss = 150, .duplicate = -3 });
@@ -608,6 +670,21 @@ test "tbf uses 64-bit attributes only for rates above 32 bits" {
     opts = requestOptions(&req).?;
     try testing.expect(findAttr(opts, qdisc.TCA_TBF_PRATE64) == null);
     try testing.expectEqualSlices(u8, &u32Bytes(0), findAttr(opts, qdisc.TCA_TBF_PBURST).?);
+}
+
+test "tbf peak burst is recovered from its duration" {
+    qdisc.setClock(test_clock);
+    defer qdisc.resetClock();
+    // The kernel reports no TCA_TBF_PBURST, only the time of the bucket:
+    // 1540 bytes at 3000000 B/s are 8020.8 ticks, rounded down.
+    var parms = qdisc.TcTbfQopt{ .limit = 7, .buffer = 8, .mtu = 8020 };
+    parms.rate.rate = 1000000;
+    parms.peakrate.rate = 3000000;
+    var b = tcMsgWithKind(1, qdisc.makeHandle(1, 0), qdisc.HANDLE_ROOT, 1, "tbf");
+    var nested = MsgBuilder{};
+    nested.attr(qdisc.TCA_TBF_PARMS, std.mem.asBytes(&parms));
+    b.attr(qdisc.TCA_OPTIONS, nested.bytes());
+    try testing.expectEqual(@as(u32, 1540), qdisc.parseQdiscMsg(b.bytes()).?.kind.tbf.minburst);
 }
 
 test "tbf decoding does not depend on attribute order" {
@@ -1120,10 +1197,10 @@ test "newHtbClass converts bits to bytes and sizes to ticks" {
     try testing.expectEqual(@as(u64, 154250), htb.rate);
     // The ceiling defaults to the rate.
     try testing.expectEqual(@as(u64, 154250), htb.ceil);
-    // Default buffer: rate / HZ + MTU = 1600 bytes, i.e. 10372 us.
-    try testing.expectEqual(@as(u32, 162062), htb.buffer);
-    // 1690 bytes take 10956 us.
-    try testing.expectEqual(@as(u32, 171187), htb.cbuffer);
+    // Default buffer: rate / HZ + MTU = 1600 bytes.
+    try testing.expectEqual(@as(u32, 162075), htb.buffer);
+    // 1690 bytes take 171191.2 ticks.
+    try testing.expectEqual(@as(u32, 171192), htb.cbuffer);
     try testing.expectEqual(@as(u32, 2), htb.prio);
     try testing.expectEqual(@as(u32, 1000), htb.quantum);
     try testing.expectEqual(@as(u32, 0), htb.level);
@@ -1177,10 +1254,10 @@ test "htb class request carries parameters and both rate tables" {
     const ctab = findAttr(opts, qdisc.TCA_HTB_CTAB).?;
     try testing.expectEqual(@as(usize, 1024), rtab.len);
     try testing.expectEqual(@as(usize, 1024), ctab.len);
-    try testing.expectEqualSlices(u8, &u32Bytes(796), rtab[0..4]);
-    try testing.expectEqualSlices(u8, &u32Bytes(207453), rtab[1020..1024]);
-    // Twice the rate: 8 bytes take 25 us.
-    try testing.expectEqualSlices(u8, &u32Bytes(390), ctab[0..4]);
+    try testing.expectEqualSlices(u8, &u32Bytes(811), rtab[0..4]);
+    try testing.expectEqualSlices(u8, &u32Bytes(207456), rtab[1020..1024]);
+    // Twice the rate: 8 bytes take 405.2 ticks.
+    try testing.expectEqualSlices(u8, &u32Bytes(406), ctab[0..4]);
 
     const parsed = qdisc.parseClassMsg(built(&req)).?;
     try testing.expectEqual(class.kind.htb, parsed.kind.htb);
@@ -1415,6 +1492,24 @@ test "tbf add and delete (integration)" {
 
     try qdisc.qdiscDel(&env.sock, &q);
     try env.expectQdiscCount(0);
+}
+
+test "tbf with a peak rate can be listed and added again (integration)" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var env = try TestLink.init("zt_tbfpk");
+    defer env.deinit();
+
+    const q = qdisc.Qdisc{
+        .attrs = env.attrs(root_handle, qdisc.HANDLE_ROOT),
+        .kind = .{ .tbf = .{ .rate = 1000000, .limit = 100000, .buffer = qdisc.xmitTime(1000000, 10000), .peakrate = 3000000, .minburst = 1540 } },
+    };
+    try env.add(&q);
+    const got = try env.onlyQdisc();
+    try testing.expectEqual(q.kind.tbf, got.kind.tbf);
+
+    try qdisc.qdiscDel(&env.sock, &q);
+    try qdisc.qdiscAdd(&env.sock, &got);
+    try testing.expectEqual(q.kind.tbf, (try env.onlyQdisc()).kind.tbf);
 }
 
 test "tbf with a 64-bit rate (integration)" {
@@ -1702,6 +1797,32 @@ fn expectNetemEqual(want: qdisc.Netem, got: qdisc.Netem) !void {
     try testing.expectEqual(want.duplicate_corr, got.duplicate_corr);
     try testing.expectEqual(want.reorder_prob, got.reorder_prob);
     try testing.expectEqual(want.rate64, got.rate64);
+}
+
+test "what a change request leaves alone (integration)" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var env = try TestLink.init("zt_change");
+    defer env.deinit();
+
+    // A netem rate that is not sent stays as it was.
+    var q = qdisc.newNetem(env.attrs(root_handle, qdisc.HANDLE_ROOT), .{ .jitter = 5000, .rate64 = 1000000 });
+    try env.add(&q);
+    try testing.expectEqual(@as(u32, 5000), (try env.onlyQdisc()).kind.netem.toAttrs().jitter);
+    q.kind.netem.rate64 = 0;
+    try qdisc.qdiscChange(&env.sock, &q);
+    try testing.expectEqual(@as(u64, 1000000), (try env.onlyQdisc()).kind.netem.rate64);
+    try qdisc.qdiscDel(&env.sock, &q);
+
+    // The number of fq_codel flows cannot be changed, not even to itself.
+    q.kind = .{ .fq_codel = .{} };
+    try env.add(&q);
+    var listed = try env.onlyQdisc();
+    try testing.expect(listed.kind.fq_codel.flows > 0);
+    try testing.expectError(error.NetlinkError, qdisc.qdiscChange(&env.sock, &listed));
+    listed.kind.fq_codel.flows = 0;
+    listed.kind.fq_codel.limit = 500;
+    try qdisc.qdiscChange(&env.sock, &listed);
+    try testing.expectEqual(@as(u32, 500), (try env.onlyQdisc()).kind.fq_codel.limit);
 }
 
 test "netem as root qdisc, with a 64-bit rate change (integration)" {
