@@ -11,7 +11,8 @@
 #   KERNEL   kernel image to boot (default: /boot/vmlinuz-$(uname -r); when
 #            that is not readable, the matching Ubuntu/Debian kernel package
 #            is downloaded with apt-get and unpacked, without installing it)
-#   MODULES  module directory (default: /lib/modules/$(uname -r))
+#   MODULES  module directory of that kernel, named <root>/lib/modules/<version>
+#            (default: /lib/modules/$(uname -r))
 #   TIMEOUT  seconds before the VM is killed (default: 600)
 #   TESTS    root source file of the tests to run (default: src/tests.zig),
 #            for example TESTS=src/tests_qdisc.zig
@@ -50,6 +51,13 @@ if command -v ldd >/dev/null && ldd "$BUSYBOX" >/dev/null 2>&1; then
 fi
 [ "$(uname -m)" = x86_64 ] || die "only x86_64 hosts are supported"
 [ -d "$MODULES" ] || die "no kernel modules in $MODULES"
+# modprobe takes the root and the version separately.
+MODULES="$(cd "$MODULES" && pwd)"
+MOD_VER="$(basename "$MODULES")"
+case "$MODULES" in
+    */lib/modules/"$MOD_VER") MOD_ROOT="${MODULES%/lib/modules/"$MOD_VER"}" ;;
+    *) die "MODULES must have the form <root>/lib/modules/<version>" ;;
+esac
 
 mkdir -p "$WORK"
 
@@ -105,7 +113,7 @@ done
 # Copy each module and its dependencies, uncompressed, in load order.
 : >"$ROOT/mods/order"
 for m in $MODS; do
-    "$MODPROBE" -S "$KVER" --show-depends "$m" 2>/dev/null | while read -r kind path _; do
+    "$MODPROBE" -d "${MOD_ROOT:-/}" -S "$MOD_VER" --show-depends "$m" 2>/dev/null | while read -r kind path _; do
         [ "$kind" = insmod ] || continue
         b="$(basename "$path")"
         b="${b%.zst}"; b="${b%.xz}"; b="${b%.gz}"

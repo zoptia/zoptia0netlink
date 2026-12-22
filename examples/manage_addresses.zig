@@ -107,17 +107,19 @@ pub fn main() !void {
 
     // Step 5: Remove the IPv4 address (ip addr del 192.168.100.1/24 dev dummy1)
     std.debug.print("\nRemoving IPv4 address 192.168.100.1/24...\n", .{});
-    netlink.addrDel(&sock, link_index, &ipv4_addr) catch |err| {
+    if (netlink.addrDel(&sock, link_index, &ipv4_addr)) {
+        std.debug.print("Removed 192.168.100.1/24 from dummy1.\n", .{});
+    } else |err| {
         std.debug.print("Failed to remove IPv4 address: {}\n", .{err});
-    };
-    std.debug.print("Removed 192.168.100.1/24 from dummy1.\n", .{});
+    }
 
     // Remove the IPv6 address (ip addr del fd00::1/64 dev dummy1)
     std.debug.print("Removing IPv6 address fd00::1/64...\n", .{});
-    netlink.addrDel(&sock, link_index, &ipv6_addr) catch |err| {
+    if (netlink.addrDel(&sock, link_index, &ipv6_addr)) {
+        std.debug.print("Removed fd00::1/64 from dummy1.\n", .{});
+    } else |err| {
         std.debug.print("Failed to remove IPv6 address: {}\n", .{err});
-    };
-    std.debug.print("Removed fd00::1/64 from dummy1.\n", .{});
+    }
 
     // Verify addresses are gone
     std.debug.print("\nAddresses after removal:\n", .{});
@@ -125,10 +127,11 @@ pub fn main() !void {
 
     // Step 6: Cleanup (ip link del dummy1)
     std.debug.print("\nCleaning up...\n", .{});
-    netlink.linkDel(&sock, link_index) catch |err| {
+    if (netlink.linkDel(&sock, link_index)) {
+        std.debug.print("Deleted 'dummy1'.\n", .{});
+    } else |err| {
         std.debug.print("Warning: failed to delete dummy1: {}\n", .{err});
-    };
-    std.debug.print("Deleted 'dummy1'.\n", .{});
+    }
     std.debug.print("Done.\n", .{});
 }
 

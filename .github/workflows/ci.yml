@@ -20,7 +20,7 @@ jobs:
           version: "0.17.1"
 
       - name: Build
-        run: zig build
+        run: zig build examples
 
       - name: Run unit tests
         run: zig build test

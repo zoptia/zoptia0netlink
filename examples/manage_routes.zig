@@ -98,10 +98,11 @@ pub fn main() !void {
 
     // Step 4: Delete the route (ip route del 10.100.0.0/16 via 10.0.0.254)
     std.debug.print("\nDeleting route 10.100.0.0/16 via 10.0.0.254...\n", .{});
-    netlink.routeDel(&sock, &route) catch |err| {
+    if (netlink.routeDel(&sock, &route)) {
+        std.debug.print("Route deleted.\n", .{});
+    } else |err| {
         std.debug.print("Failed to delete route: {}\n", .{err});
-    };
-    std.debug.print("Route deleted.\n", .{});
+    }
 
     // Verify the route is gone
     std.debug.print("\nIPv4 routing table after deletion:\n", .{});
@@ -109,10 +110,11 @@ pub fn main() !void {
 
     // Step 5: Cleanup (ip link del dummy2)
     std.debug.print("\nCleaning up...\n", .{});
-    netlink.linkDel(&sock, link_index) catch |err| {
+    if (netlink.linkDel(&sock, link_index)) {
+        std.debug.print("Deleted 'dummy2'.\n", .{});
+    } else |err| {
         std.debug.print("Warning: failed to delete dummy2: {}\n", .{err});
-    };
-    std.debug.print("Deleted 'dummy2'.\n", .{});
+    }
     std.debug.print("Done.\n", .{});
 }
 

@@ -2,7 +2,13 @@
 
 zoptia0netlink is a Zig library for Linux netlink communication. It provides a
 typed interface for managing network interfaces, IP addresses, routes, and
-neighbor (ARP/NDP) entries. All operations require elevated privileges (root).
+neighbor (ARP/NDP) entries. Changing the configuration requires
+`CAP_NET_ADMIN`; most list operations do not.
+
+Unless noted otherwise, operations fail with `NetlinkError` when the kernel
+rejects the request -- `last_errno` and `lastExtAck()` of the socket then hold
+the reason -- and with the transport's own error (`SendFailed`, `RecvFailed`,
+`RequestTooLarge`, ...) when the request could not be sent or answered.
 
 ---
 
@@ -46,7 +52,7 @@ Opens a netlink socket, binds it, and reads back the kernel-assigned port ID.
 - **protocol** -- Netlink protocol family. Use `NETLINK_ROUTE` (0) for all
   link/addr/route/neigh operations.
 - **Returns** -- A ready-to-use `NetlinkSocket`.
-- **Errors** -- `SocketError`, `BindError`, `GetSockNameFailed`.
+- **Errors** -- `SocketOpenFailed`, `BindFailed`, `GetSockNameFailed`.
 
 ### `fromFd`
 
@@ -91,7 +97,9 @@ pub fn receive(self: *NetlinkSocket, buf: []u8) !struct { len: usize, pid: u32 }
 Receives a netlink message into `buf`.
 
 - **Returns** -- Number of bytes received and the sender's port ID.
-- **Errors** -- `ShortRead` if fewer than `@sizeOf(NlMsgHdr)` bytes arrived.
+- **Errors** -- `ShortRead` if fewer than `@sizeOf(NlMsgHdr)` bytes arrived,
+  `MessageTruncated` if the datagram did not fit `buf` (it is lost),
+  `RecvFailed` otherwise.
 
 ### `getNextSeq`
 
@@ -99,7 +107,7 @@ Receives a netlink message into `buf`.
 pub fn getNextSeq(self: *NetlinkSocket) u32
 ```
 
-Increments and returns the next sequence number. Used internally by
+Advances and returns the sequence number, which wraps around and is never 0. Used internally by
 `NetlinkRequest.execute` to match requests with responses.
 
 ---
@@ -189,8 +197,7 @@ caller must free the returned slice with the same allocator.
 pub fn linkByName(sock: *NetlinkSocket, name: []const u8) LinkError!LinkAttrs
 ```
 
-Finds a single interface by name. Internally calls `linkList` and does a
-linear scan.
+Finds a single interface by its name or one of its alternative names.
 
 - **Equivalent** -- `ip link show <name>`
 - **Errors** -- `LinkError` (`LinkAddError` plus `LinkNotFound`).
@@ -201,7 +208,7 @@ linear scan.
 pub fn linkByIndex(sock: *NetlinkSocket, index: i32) LinkError!LinkAttrs
 ```
 
-Finds a single interface by its ifindex. Internally calls `linkList`.
+Finds a single interface by its ifindex.
 
 - **Errors** -- `LinkError`.
 

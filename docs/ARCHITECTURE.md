@@ -61,37 +61,37 @@ extension patterns of the zoptia0netlink library.
 
 ### File inventory
 
-| File           | Lines | Role |
-|----------------|-------|------|
-| `netlink.zig`  | ~95   | Public facade; re-exports types and functions |
-| `nl.zig`       | ~1090 | Socket management, message serialization/deserialization, constants |
-| `types.zig`    | ~715  | Domain types (`LinkAttrs`, `Addr`, `Route`, `Neigh`, `Nexthop`, `IPNet`, enums) |
-| `link.zig`     | ~980  | Link CRUD, type-specific link data, TUN/TAP creation, flag manipulation |
-| `addr.zig`     | ~225  | Address add/replace/delete/list |
-| `route.zig`    | ~460  | Route add/replace/delete/list, multipath and via encoding |
-| `neigh.zig`    | ~190  | Neighbor add/set/append/delete/list |
-| `nexthop.zig`  | ~225  | Nexthop object and group add/replace/delete/list |
-| `rule.zig`     | ~460  | Policy routing rules |
-| `subscribe.zig`| ~200  | Kernel notifications: link, address, route and neighbor events |
-| `qdisc.zig`    | ~1870 | Traffic control qdiscs and classes, handles, scheduler clock |
-| `filter.zig`   | ~2170 | Traffic control filters, actions and chains |
-| `conntrack.zig`| ~1070 | Connection tracking over `NETLINK_NETFILTER` |
-| `ipset.zig`    | ~965  | IP sets over `NETLINK_NETFILTER` |
-| `genl.zig`     | ~340  | Generic netlink family resolution and request helpers |
-| `ethtool.zig`  | ~1340 | ethtool over generic netlink and ioctl |
-| `link_set.zig` | ~1010 | Operations that change existing links, VF settings, bridge port flags, bond slaves |
-| `route_encap.zig` | ~1020 | Route encapsulations: MPLS, SEG6, SEG6LOCAL, BPF, IP |
-| `bridge.zig`   | ~590  | Bridge VLANs, VLAN tunnel mappings, VXLAN VNI filter |
-| `xfrm*.zig`    | ~1890 | IPsec states, policies and monitor over `NETLINK_XFRM` |
-| `sock_diag.zig`| ~1250 | Socket diagnostics over `NETLINK_SOCK_DIAG` |
-| `devlink.zig`  | ~1520 | devlink over generic netlink |
-| `rdma.zig`     | ~740  | RDMA links and statistics over `NETLINK_RDMA` |
-| `vdpa.zig`     | ~750  | vDPA devices over generic netlink |
-| `fou.zig`, `gtp.zig`, `netdev.zig` | ~850 | Further generic netlink families |
-| `netns.zig`    | ~440  | Namespace ids and handles, sockets in other namespaces |
-| `sockopt.zig`  | ~280  | Netlink socket options |
-| `proc_event.zig` | ~400 | Process events over `NETLINK_CONNECTOR` |
-| `bpf.zig`      | ~170  | Minimal BPF program loading |
+| File           | Role |
+|----------------|------|
+| `netlink.zig`  | Public facade; re-exports types and functions |
+| `nl.zig`       | Socket management, message serialization/deserialization, constants |
+| `types.zig`    | Domain types (`LinkAttrs`, `Addr`, `Route`, `Neigh`, `Nexthop`, `IPNet`, enums) |
+| `link.zig`     | Link CRUD, type-specific link data, TUN/TAP creation, flag manipulation |
+| `addr.zig`     | Address add/replace/delete/list |
+| `route.zig`    | Route add/replace/delete/list, multipath and via encoding |
+| `neigh.zig`    | Neighbor add/set/append/delete/list |
+| `nexthop.zig`  | Nexthop object and group add/replace/delete/list |
+| `rule.zig`     | Policy routing rules |
+| `subscribe.zig`| Kernel notifications: link, address, route and neighbor events |
+| `qdisc.zig`    | Traffic control qdiscs and classes, handles, scheduler clock |
+| `filter.zig`   | Traffic control filters, actions and chains |
+| `conntrack.zig`| Connection tracking over `NETLINK_NETFILTER` |
+| `ipset.zig`    | IP sets over `NETLINK_NETFILTER` |
+| `genl.zig`     | Generic netlink family resolution and request helpers |
+| `ethtool.zig`  | ethtool over generic netlink and ioctl |
+| `link_set.zig` | Operations that change existing links, VF settings, bridge port flags, bond slaves |
+| `route_encap.zig` | Route encapsulations: MPLS, SEG6, SEG6LOCAL, BPF, IP |
+| `bridge.zig`   | Bridge VLANs, VLAN tunnel mappings, VXLAN VNI filter |
+| `xfrm*.zig`    | IPsec states, policies and monitor over `NETLINK_XFRM` |
+| `sock_diag.zig`| Socket diagnostics over `NETLINK_SOCK_DIAG` |
+| `devlink.zig`  | devlink over generic netlink |
+| `rdma.zig`     | RDMA links and statistics over `NETLINK_RDMA` |
+| `vdpa.zig`     | vDPA devices over generic netlink |
+| `fou.zig`, `gtp.zig`, `netdev.zig` | Further generic netlink families |
+| `netns.zig`    | Namespace ids and handles, sockets in other namespaces |
+| `sockopt.zig`  | Netlink socket options |
+| `proc_event.zig` | Process events over `NETLINK_CONNECTOR` |
+| `bpf.zig`      | Minimal BPF program loading |
 
 Each of the modules from `rule.zig` down keeps its constants and types in its
 own file and its tests in `tests_<module>.zig`, which `tests.zig` imports.

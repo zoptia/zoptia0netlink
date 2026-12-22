@@ -95,10 +95,11 @@ pub fn main() !void {
 
     // Step 4: Delete the neighbor entry (ip neigh del 10.200.0.50 dev dummy3)
     std.debug.print("\nDeleting neighbor 10.200.0.50...\n", .{});
-    netlink.neighDel(&sock, &neigh_entry) catch |err| {
+    if (netlink.neighDel(&sock, &neigh_entry)) {
+        std.debug.print("Neighbor entry deleted.\n", .{});
+    } else |err| {
         std.debug.print("Failed to delete neighbor: {}\n", .{err});
-    };
-    std.debug.print("Neighbor entry deleted.\n", .{});
+    }
 
     // Verify deletion
     std.debug.print("\nNeighbor table after deletion:\n", .{});
@@ -106,10 +107,11 @@ pub fn main() !void {
 
     // Step 5: Cleanup (ip link del dummy3)
     std.debug.print("\nCleaning up...\n", .{});
-    netlink.linkDel(&sock, link_index) catch |err| {
+    if (netlink.linkDel(&sock, link_index)) {
+        std.debug.print("Deleted 'dummy3'.\n", .{});
+    } else |err| {
         std.debug.print("Warning: failed to delete dummy3: {}\n", .{err});
-    };
-    std.debug.print("Deleted 'dummy3'.\n", .{});
+    }
     std.debug.print("Done.\n", .{});
 }
 

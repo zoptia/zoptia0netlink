@@ -12,7 +12,8 @@ zoptia0netlink interfaces directly with the Linux netlink subsystem. Many netlin
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 0.1.x   | Yes                |
+| 0.3.x   | Yes                |
+| < 0.3   | No                 |
 
 ## Reporting a Vulnerability
 

@@ -6,7 +6,7 @@
 // Equivalent command:
 //   ip link show
 //
-// Requires root privileges to open a netlink socket.
+// Does not require root privileges.
 
 const std = @import("std");
 const netlink = @import("netlink");
@@ -17,7 +17,6 @@ pub fn main() !void {
     // Open a netlink socket for route operations
     var sock = netlink.NetlinkSocket.open(0) catch |err| {
         std.debug.print("Failed to open netlink socket: {}\n", .{err});
-        std.debug.print("This program requires root privileges.\n", .{});
         return err;
     };
     defer sock.close();
@@ -51,7 +50,8 @@ pub fn main() !void {
         }
 
         std.debug.print("{d:<6} {s:<16} {d:<8} {s:<20} {s:<12} {s:<10}\n", .{
-            link.index,
+            // Signed integers would be printed with a leading "+" when padded.
+            @as(u32, @intCast(link.index)),
             name,
             link.mtu,
             mac_str,

@@ -6,13 +6,13 @@
 //
 // Equivalent commands:
 //   ip link add br0 type bridge
-//   ip link add dummy0 type dummy
-//   ip link set dummy0 master br0
+//   ip link add port0 type dummy
+//   ip link set port0 master br0
 //   ip link set br0 up
 //
 // Cleanup:
 //   ip link del br0
-//   ip link del dummy0
+//   ip link del port0
 //
 // Requires root privileges.
 
@@ -47,10 +47,10 @@ pub fn main() !void {
     };
     std.debug.print("Bridge 'br0' has index {d}.\n", .{bridge.index});
 
-    // Step 2: Create a dummy interface (ip link add dummy0 type dummy)
-    std.debug.print("Creating dummy interface 'dummy0'...\n", .{});
+    // Step 2: Create a dummy interface (ip link add port0 type dummy)
+    std.debug.print("Creating dummy interface 'port0'...\n", .{});
     var dummy_attrs = netlink.LinkAttrs{};
-    dummy_attrs.setName("dummy0");
+    dummy_attrs.setName("port0");
     dummy_attrs.link_type = .dummy;
 
     netlink.linkAdd(&sock, &dummy_attrs) catch |err| {
@@ -59,25 +59,25 @@ pub fn main() !void {
         netlink.linkDel(&sock, bridge.index) catch {};
         return err;
     };
-    std.debug.print("Dummy interface 'dummy0' created.\n", .{});
+    std.debug.print("Dummy interface 'port0' created.\n", .{});
 
     // Look up the dummy interface to get its index
-    const dummy = netlink.linkByName(&sock, "dummy0") catch |err| {
-        std.debug.print("Failed to find dummy interface 'dummy0': {}\n", .{err});
+    const dummy = netlink.linkByName(&sock, "port0") catch |err| {
+        std.debug.print("Failed to find dummy interface 'port0': {}\n", .{err});
         netlink.linkDel(&sock, bridge.index) catch {};
         return err;
     };
-    std.debug.print("Dummy interface 'dummy0' has index {d}.\n", .{dummy.index});
+    std.debug.print("Dummy interface 'port0' has index {d}.\n", .{dummy.index});
 
-    // Step 3: Add dummy0 as a port of br0 (ip link set dummy0 master br0)
-    std.debug.print("Adding 'dummy0' as port of 'br0'...\n", .{});
+    // Step 3: Add port0 as a port of br0 (ip link set port0 master br0)
+    std.debug.print("Adding 'port0' as port of 'br0'...\n", .{});
     netlink.linkSetMaster(&sock, dummy.index, bridge.index) catch |err| {
         std.debug.print("Failed to set master: {}\n", .{err});
         netlink.linkDel(&sock, dummy.index) catch {};
         netlink.linkDel(&sock, bridge.index) catch {};
         return err;
     };
-    std.debug.print("'dummy0' is now a port of 'br0'.\n", .{});
+    std.debug.print("'port0' is now a port of 'br0'.\n", .{});
 
     // Step 4: Bring the bridge up (ip link set br0 up)
     std.debug.print("Bringing 'br0' up...\n", .{});
@@ -103,29 +103,31 @@ pub fn main() !void {
         updated_bridge.mtu,
     });
 
-    // Verify that dummy0 has br0 as master
-    const updated_dummy = netlink.linkByName(&sock, "dummy0") catch |err| {
+    // Verify that port0 has br0 as master
+    const updated_dummy = netlink.linkByName(&sock, "port0") catch |err| {
         std.debug.print("Failed to verify dummy: {}\n", .{err});
         netlink.linkDel(&sock, dummy.index) catch {};
         netlink.linkDel(&sock, bridge.index) catch {};
         return err;
     };
-    std.debug.print("  Dummy 'dummy0': index={d}, master_index={d}\n", .{
+    std.debug.print("  Dummy 'port0': index={d}, master_index={d}\n", .{
         updated_dummy.index,
         updated_dummy.master_index,
     });
 
-    // Cleanup: remove interfaces (ip link del dummy0 && ip link del br0)
+    // Cleanup: remove interfaces (ip link del port0 && ip link del br0)
     std.debug.print("\nCleaning up...\n", .{});
-    netlink.linkDel(&sock, dummy.index) catch |err| {
-        std.debug.print("Warning: failed to delete dummy0: {}\n", .{err});
-    };
-    std.debug.print("Deleted 'dummy0'.\n", .{});
+    if (netlink.linkDel(&sock, dummy.index)) {
+        std.debug.print("Deleted 'port0'.\n", .{});
+    } else |err| {
+        std.debug.print("Warning: failed to delete port0: {}\n", .{err});
+    }
 
-    netlink.linkDel(&sock, bridge.index) catch |err| {
+    if (netlink.linkDel(&sock, bridge.index)) {
+        std.debug.print("Deleted 'br0'.\n", .{});
+    } else |err| {
         std.debug.print("Warning: failed to delete br0: {}\n", .{err});
-    };
-    std.debug.print("Deleted 'br0'.\n", .{});
+    }
 
     std.debug.print("Done.\n", .{});
 }
