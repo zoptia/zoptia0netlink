@@ -198,9 +198,15 @@ pub const Timeouts = struct {
     receive_us: u64,
 };
 
-fn timevalOf(timeout_us: u64) SockOptError!linux.timeval {
+// struct timeval as SO_SNDTIMEO and SO_RCVTIMEO use it: two C longs.
+const Timeval = extern struct {
+    sec: isize,
+    usec: isize,
+};
+
+fn timevalOf(timeout_us: u64) SockOptError!Timeval {
     return .{
-        .sec = std.math.cast(@FieldType(linux.timeval, "sec"), timeout_us / std.time.us_per_s) orelse return error.InvalidValue,
+        .sec = std.math.cast(isize, timeout_us / std.time.us_per_s) orelse return error.InvalidValue,
         .usec = @intCast(timeout_us % std.time.us_per_s),
     };
 }
@@ -211,7 +217,7 @@ fn setTimeout(sock: *nl.NetlinkSocket, option: u32, timeout_us: u64) SockOptErro
 }
 
 fn getTimeout(sock: *nl.NetlinkSocket, option: u32) SockOptError!u64 {
-    var tv: linux.timeval = undefined;
+    var tv: Timeval = undefined;
     try getOption(sock.fd, linux.SOL.SOCKET, option, std.mem.asBytes(&tv));
     if (tv.sec < 0 or tv.usec < 0) return error.Unexpected;
     return @as(u64, @intCast(tv.sec)) * std.time.us_per_s + @as(u64, @intCast(tv.usec));

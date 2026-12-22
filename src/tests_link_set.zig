@@ -1281,6 +1281,8 @@ test "link set macvlan mode integration" {
 
     // Passthru mode cannot be switched to.
     try testing.expectError(error.NetlinkError, ls.linkSetMacvlanMode(&sock, macvlan, .macvlan, .passthru));
+    // .default names no mode.
+    try testing.expectError(error.NetlinkError, ls.linkSetMacvlanMode(&sock, macvlan, .macvlan, .default));
     try testing.expectEqual(@as(u32, 4), nl.readUint32(try infoData(&sock, macvlan, ls.IFLA_MACVLAN_MODE, &buf)));
 
     // The kind has to match the link.

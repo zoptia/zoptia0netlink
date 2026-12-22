@@ -149,10 +149,19 @@ test "table above 255 moves into FRA_TABLE" {
     try testing.expectEqual(@as(u32, 1000), (try roundTrip(&.{ .table = 1000 })).table);
 }
 
-test "suppress settings need a table" {
-    var req = try buildAdd(&.{ .suppress_prefixlen = 0, .suppress_ifgroup = 1 });
-    try testing.expect(findAttr(attrsOf(&req), rule.FRA_SUPPRESS_PREFIXLEN) == null);
-    try testing.expect(findAttr(attrsOf(&req), rule.FRA_SUPPRESS_IFGROUP) == null);
+test "suppress settings are sent without a table" {
+    var req = try buildDel(&.{ .suppress_prefixlen = 0, .suppress_ifgroup = 1 });
+    try testing.expectEqual(@as(u32, 0), nl.readUint32(findAttr(attrsOf(&req), rule.FRA_SUPPRESS_PREFIXLEN).?));
+    try testing.expectEqual(@as(u32, 1), nl.readUint32(findAttr(attrsOf(&req), rule.FRA_SUPPRESS_IFGROUP).?));
+}
+
+test "an l3mdev rule round-trips" {
+    const r = Rule{ .priority = 1000, .l3mdev = true };
+    var req = try buildAdd(&r);
+    try testing.expectEqualSlices(u8, &.{1}, findAttr(attrsOf(&req), rule.FRA_L3MDEV).?);
+    try testing.expect((try roundTrip(&r)).l3mdev);
+    try testing.expect(!r.eql(&.{ .priority = 1000 }));
+    try testing.expect(findAttr(attrsOf(&(try buildAdd(&.{ .priority = 1000 }))), rule.FRA_L3MDEV) == null);
 }
 
 test "a goto rule sets the goto action" {
@@ -415,4 +424,49 @@ test "IPv6 rule with a tunnel id and a goto rule" {
     try testing.expectEqual(@as(usize, 1), rules.len);
     try testing.expectEqual(@as(?u32, 31339), rules[0].goto);
     try testing.expectEqual(rule.FR_ACT_GOTO, rules[0].type_);
+}
+
+test "a rule is not deleted through suppress settings it does not have" {
+    if (std.os.linux.getuid() != 0) return error.SkipZigTest;
+
+    var sock = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
+    defer sock.close();
+
+    const plain = Rule{ .priority = 31340, .table = 31340 };
+    try rule.ruleAdd(&sock, &plain);
+    var deleted = false;
+    defer if (!deleted) rule.ruleDel(&sock, &plain) catch {};
+
+    try testing.expectError(error.NetlinkError, rule.ruleDel(&sock, &.{ .priority = 31340, .suppress_prefixlen = 3 }));
+    try testing.expectError(error.NetlinkError, rule.ruleDel(&sock, &.{ .priority = 31340, .suppress_ifgroup = 3 }));
+    try expectListed(&sock, nl.FAMILY_V4, &plain, true);
+
+    try rule.ruleDel(&sock, &plain);
+    deleted = true;
+    try expectListed(&sock, nl.FAMILY_V4, &plain, false);
+}
+
+test "a listed l3mdev rule can be deleted and added again" {
+    if (std.os.linux.getuid() != 0) return error.SkipZigTest;
+
+    var sock = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
+    defer sock.close();
+
+    const wanted = Rule{ .priority = 31341, .l3mdev = true };
+    rule.ruleAdd(&sock, &wanted) catch |err| {
+        // The kernel may lack L3 master device support.
+        if (sock.last_errno == 22 or sock.last_errno == 95) return error.SkipZigTest;
+        return err;
+    };
+    defer rule.ruleDel(&sock, &wanted) catch {};
+
+    for (0..2) |_| {
+        const rules = try rule.ruleListFiltered(&sock, nl.FAMILY_V4, &wanted, .{ .priority = true }, testing.allocator);
+        defer testing.allocator.free(rules);
+        try testing.expectEqual(@as(usize, 1), rules.len);
+        try testing.expect(rules[0].l3mdev);
+        try testing.expectEqual(@as(u32, 0), rules[0].table);
+        try rule.ruleDel(&sock, &rules[0]);
+        try rule.ruleAdd(&sock, &rules[0]);
+    }
 }

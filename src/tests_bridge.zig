@@ -191,6 +191,24 @@ test "tunnel mapping request for a range" {
     try testing.expectEqual(@as(usize, 8 + 2 * 28), (try afSpec(&full)).len);
 }
 
+test "tunnel id 0 is a mapping, not a VLAN change" {
+    var req = buildVlan(nl.RTM_DELLINK, 7, .{ .vid = 10, .tun_id = 0 });
+    const single = tunnelInfo(0, 10, 0);
+    try expectAttrs(try afSpec(&req), &.{
+        .{ .type_ = bridge.IFLA_BRIDGE_VLAN_TUNNEL_INFO, .data = single.bytes() },
+    });
+
+    // A range with only one end given is sent as such for the kernel to
+    // refuse, not cut to its first VLAN.
+    req = buildVlan(nl.RTM_SETLINK, 7, .{ .vid = 10, .vid_end = 11, .tun_id = 20 });
+    const begin = tunnelInfo(20, 10, bridge.BRIDGE_VLAN_INFO_RANGE_BEGIN);
+    const end = tunnelInfo(0, 11, bridge.BRIDGE_VLAN_INFO_RANGE_END);
+    try expectAttrs(try afSpec(&req), &.{
+        .{ .type_ = bridge.IFLA_BRIDGE_VLAN_TUNNEL_INFO, .data = begin.bytes() },
+        .{ .type_ = bridge.IFLA_BRIDGE_VLAN_TUNNEL_INFO, .data = end.bytes() },
+    });
+}
+
 test "VLAN dump request asks for one entry per VLAN" {
     var req = nl.NetlinkRequest.init(nl.RTM_GETLINK, nl.NLM_F_DUMP);
     bridge.buildVlanDumpRequest(&req);
@@ -589,6 +607,21 @@ test "bridge VLAN tunnel mappings: add, show and delete, single and range" {
 
     try bridge.bridgeVlanDelTunnelInfo(&sock, vxlan, 10, 20, .{});
     try expectTunnels(&sock, 0, &.{});
+
+    // Tunnel id 0 is an id like any other; the VLANs themselves stay.
+    const before = try bridge.bridgeVlanList(&sock, vxlan, testing.allocator);
+    defer testing.allocator.free(before);
+    try bridge.bridgeVlanAddTunnelInfo(&sock, vxlan, 10, 0, .{});
+    try expectTunnels(&sock, vxlan, &.{.{ .link_index = vxlan, .tun_id = 0, .vid = 10 }});
+    try bridge.bridgeVlanDelTunnelInfo(&sock, vxlan, 10, 0, .{});
+    try expectTunnels(&sock, vxlan, &.{});
+    const after = try bridge.bridgeVlanList(&sock, vxlan, testing.allocator);
+    defer testing.allocator.free(after);
+    try testing.expectEqualSlices(bridge.BridgeVlanEntry, before, after);
+
+    // Half a range is refused rather than cut to its first VLAN.
+    try testing.expectError(error.NetlinkError, bridge.bridgeVlanAddRangeTunnelInfoRange(&sock, vxlan, 10, 12, 20, 0, .{}));
+    try expectTunnels(&sock, vxlan, &.{});
 
     // The kernel reports a range by its ends; the middle is filled in.
     try bridge.bridgeVlanAddRangeTunnelInfoRange(&sock, vxlan, 10, 12, 20, 22, .{});

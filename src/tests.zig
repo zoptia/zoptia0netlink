@@ -158,6 +158,16 @@ test "a route with a user-defined scope is decoded" {
     try testing.expectEqual(@as(u8, 100), @backingInt(parsed.scope));
 }
 
+test "a label cut by setLabel is refused" {
+    var sock = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
+    defer sock.close();
+    var a = types.Addr{ .ip = .{ .v4 = .{ 192, 0, 2, 1 } }, .prefix_len = 24 };
+    a.setLabel("1234567890123456");
+    try testing.expectError(error.LabelTooLong, netlink.addrAdd(&sock, 1, &a));
+    a.setLabel("123456789012345");
+    try testing.expect(!a.label_truncated);
+}
+
 test "parseIP rejects malformed addresses" {
     const bad = [_][]const u8{
         "",          "12345::", "::12345",       "fffff:0:0:0:0:0:0:1", ":1:2:3:4:5:6:7:8",      "1:2:3:4:5:6:7:8:",
@@ -2217,7 +2227,7 @@ test "nexthop id zero is still sent so the kernel allocates one" {
     try testing.expect(nexthop.parseNexthopMsg(req.data_buf[0..req.data_len]).?.blackhole);
 }
 
-test "nexthop group weights are stored minus one and clamped" {
+test "nexthop group weights are stored minus one" {
     var nh = types.Nexthop{ .id = 10 };
     try nh.setGroup(&.{
         .{ .id = 1, .weight = 0 },
@@ -2232,17 +2242,17 @@ test "nexthop group weights are stored minus one and clamped" {
     const attrs = requestAttrs(&req, nl.NhMsg);
     const group = findAttr(attrs, nl.NHA_GROUP).?;
     try testing.expectEqual(@as(usize, 5 * 8), group.len);
-    const wire_weights = [_]u8{ 0, 0, 19, 255, 255 };
+    const wire_weights = [_]u16{ 0, 0, 19, 255, 999 };
     for (wire_weights, 0..) |w, i| {
         const entry = nl.bytesAsValue(nl.NexthopGrp, group[i * 8 ..]);
         try testing.expectEqual(@as(u32, @intCast(i + 1)), entry.id);
-        try testing.expectEqual(w, entry.weight);
+        try testing.expectEqual(w, @as(u16, entry.weight_high) << 8 | entry.weight);
     }
     // A plain multipath group does not name its type.
     try testing.expect(findAttr(attrs, nl.NHA_GROUP_TYPE) == null);
 
     const parsed = nexthop.parseNexthopMsg(req.data_buf[0..req.data_len]).?;
-    const weights = [_]u16{ 1, 1, 20, 256, 256 };
+    const weights = [_]u16{ 1, 1, 20, 256, 1000 };
     try testing.expectEqual(weights.len, parsed.getGroup().len);
     for (weights, parsed.getGroup(), 0..) |w, member, i| {
         try testing.expectEqual(@as(u32, @intCast(i + 1)), member.id);

@@ -47,6 +47,7 @@ pub const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
 pub const RTM_F_FIB_MATCH: u32 = 0x2000;
 pub const RTM_F_OFFLOAD: u32 = 0x4000;
 pub const RTM_F_TRAP: u32 = 0x8000;
+pub const RTM_F_OFFLOAD_FAILED: u32 = 0x20000000;
 
 // Nexthop flags a route or a multipath nexthop can be given.
 pub const FLAG_ONLINK = types.RTNH_F_ONLINK;
@@ -176,7 +177,10 @@ pub fn routeReplace(sock: *nl.NetlinkSocket, route: *const types.Route) RouteErr
     return routeHandle(sock, route, &req);
 }
 
-// routeDel removes a route.
+// routeDel removes a route: the first one that agrees with `route` in its
+// destination, table and all fields that are sent. The defaults of a Route are
+// sent too, so a route found by its destination only needs a `protocol` of
+// .unspec, a `scope` of .nowhere and a `type_` of 0, which match any.
 // Equivalent to: `ip route del $route`
 pub fn routeDel(sock: *nl.NetlinkSocket, route: *const types.Route) RouteError!void {
     var req = nl.NetlinkRequest.init(nl.RTM_DELROUTE, nl.NLM_F_ACK);
@@ -184,15 +188,28 @@ pub fn routeDel(sock: *nl.NetlinkSocket, route: *const types.Route) RouteError!v
 }
 
 fn routeHandle(sock: *nl.NetlinkSocket, route: *const types.Route, req: *nl.NetlinkRequest) RouteError!void {
-    try buildRouteRequest(req, route);
+    if (route.nh_id == 0) {
+        try buildRouteRequest(req, route);
+    } else {
+        // The nexthop is either described or named by id, never both.
+        var by_id = route.*;
+        by_id.family = routeFamily(route);
+        by_id.gw = null;
+        by_id.via = null;
+        by_id.link_index = 0;
+        by_id.multipath_len = 0;
+        by_id.encap = null;
+        by_id.encap_ip6 = null;
+        try buildRouteRequest(req, &by_id);
+    }
     if (req.overflowed) return error.RequestTooLarge;
 
     try req.executeDiscard(sock);
 }
 
 // The address family of a route request: the explicit `family` if set,
-// otherwise that of the destination (AF_MPLS for a label), gateway or
-// source, in that order. A gateway-only route can therefore be pinned to
+// otherwise that of the destination (AF_MPLS for a label), gateway, source
+// or source prefix, in that order. A gateway-only route can therefore be pinned to
 // IPv6 through `family`, which is how a v4-mapped gateway (::ffff:a.b.c.d)
 // is requested.
 pub fn routeFamily(route: *const types.Route) u8 {
@@ -204,6 +221,7 @@ pub fn routeFamily(route: *const types.Route) u8 {
         if (nh.gw) |gw| return nl.getIPFamily(gw);
     }
     if (route.src) |src| return nl.getIPFamily(src);
+    if (route.src_net) |net| return nl.getIPFamily(net.ip);
     return nl.FAMILY_V4;
 }
 
@@ -315,12 +333,19 @@ fn putNewDst(w: *AttrWriter, stack: *const types.MplsStack) encap.EncodeError!vo
     w.put(nl.RTA_NEWDST, try encap.encodeMplsStack(&buf, stack));
 }
 
+// Flags that report the state of a route or nexthop. The kernel sets them
+// itself and refuses a request with some of them.
+const nexthop_state_flags = types.RTNH_F_DEAD | types.RTNH_F_LINKDOWN | types.RTNH_F_OFFLOAD |
+    types.RTNH_F_TRAP | types.RTNH_F_UNRESOLVED;
+const route_state_flags = nexthop_state_flags | RTM_F_OFFLOAD | RTM_F_TRAP | RTM_F_OFFLOAD_FAILED;
+
 // Fill `req` with the rtmsg and attributes describing `route`. A route too
 // large for the request buffer leaves `req.overflowed` set.
 pub fn buildRouteRequest(req: *nl.NetlinkRequest, route: *const types.Route) BuildError!void {
     const family = routeFamily(route);
     if (route.dst) |dst| if (nl.getIPFamily(dst.ip) != family) return error.FamilyMismatch;
     if (route.src) |src| if (nl.getIPFamily(src) != family) return error.FamilyMismatch;
+    if (route.src_net) |net| if (nl.getIPFamily(net.ip) != family) return error.FamilyMismatch;
     if (route.gw) |gw| if (nl.getIPFamily(gw) != family) return error.FamilyMismatch;
     if (route.new_dst != null and family != nl.FAMILY_MPLS) return error.FamilyMismatch;
     for (route.getMultipath()) |nh| {
@@ -338,7 +363,8 @@ pub fn buildRouteRequest(req: *nl.NetlinkRequest, route: *const types.Route) Bui
         .protocol = @backingInt(route.protocol),
         .scope = @backingInt(route.scope),
         .type_ = route.type_,
-        .flags = route.flags,
+        .flags = route.flags & ~route_state_flags,
+        .src_len = if (route.src_net) |net| net.prefix_len else 0,
     };
 
     if (route.dst) |dst| {
@@ -366,7 +392,7 @@ pub fn buildRouteRequest(req: *nl.NetlinkRequest, route: *const types.Route) Bui
 
     if (route.new_dst) |*stack| try putNewDst(&w, stack);
 
-    // The preferred source address is what `ip route` calls src.
+    if (route.src_net) |net| w.put(nl.RTA_SRC, net.ip.toBytes());
     if (route.src) |src| w.put(nl.RTA_PREFSRC, src.toBytes());
     if (route.gw) |gw| w.put(nl.RTA_GATEWAY, gw.toBytes());
     if (route.via) |via| {
@@ -381,7 +407,7 @@ pub fn buildRouteRequest(req: *nl.NetlinkRequest, route: *const types.Route) Bui
         for (route.getMultipath()) |*nh| {
             const nh_start = w.len;
             const hdr = nl.RtNexthop{
-                .flags = nh.flags,
+                .flags = nh.flags & ~nexthop_state_flags,
                 .hops = nh.hops,
                 .ifindex = nh.link_index,
             };
@@ -406,7 +432,6 @@ pub fn buildRouteRequest(req: *nl.NetlinkRequest, route: *const types.Route) Bui
     if (route.table >= 256) w.put(nl.RTA_TABLE, &nl.uint32Attr(route.table));
     if (route.realm > 0) w.put(nl.RTA_FLOW, &nl.uint32Attr(route.realm));
     if (route.pref) |pref| w.put(nl.RTA_PREF, &.{pref});
-    // Lifetime in seconds; the kernel ignores 0.
     if (route.expires) |expires| w.put(nl.RTA_EXPIRES, &nl.uint32Attr(expires));
 
     putMetrics(&w, route);
@@ -789,7 +814,17 @@ pub fn parseRouteMsg(data: []const u8) types.Route {
                     route.dst = .{ .ip = ip, .prefix_len = msg.dst_len };
                 }
             },
-            nl.RTA_SRC, nl.RTA_PREFSRC => {
+            nl.RTA_SRC => {
+                const ip = nl.Address.fromSlice(attr.data) catch continue;
+                // IPv4 has no source-specific routes: there it is the source
+                // address a lookup was made for.
+                if (ip == .v4) {
+                    route.src = ip;
+                } else {
+                    route.src_net = .{ .ip = ip, .prefix_len = msg.src_len };
+                }
+            },
+            nl.RTA_PREFSRC => {
                 route.src = nl.Address.fromSlice(attr.data) catch null;
             },
             nl.RTA_GATEWAY => {
@@ -820,8 +855,10 @@ pub fn parseRouteMsg(data: []const u8) types.Route {
                 if (attr.data.len < @sizeOf(types.RouteCacheInfo)) continue;
                 const info = nl.bytesAsValue(types.RouteCacheInfo, attr.data);
                 route.cache_info = info;
-                // The remaining lifetime is reported in clock ticks.
-                if (info.expires > 0) route.expires = @as(u32, @intCast(info.expires)) / 100;
+                // The remaining lifetime is reported in clock ticks: 0 for a
+                // route without one, negative for an expired route that has
+                // not been removed yet.
+                if (info.expires != 0) route.expires = @as(u32, @intCast(@max(info.expires, 0))) / 100;
             },
             nl.RTA_VIA => {
                 route.via = decodeVia(attr.data) catch null;

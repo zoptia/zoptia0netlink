@@ -248,7 +248,8 @@ Sets the MTU of an interface.
 pub fn linkSetName(sock: *NetlinkSocket, index: i32, name: []const u8) LinkAddError!void
 ```
 
-Renames an interface. The interface must be down. Maximum 15 characters.
+Renames an interface. The interface must be down. A name of more than 15
+bytes fails with `NameTooLong`, an empty one with `InvalidArgument`.
 
 - **Equivalent** -- `ip link set <name> name <newname>`
 
@@ -746,7 +747,7 @@ Defined in `src/types.zig`. Represents the attributes of a network interface.
 **Methods:**
 
 - `getName(self: *const LinkAttrs) []const u8` -- Returns the interface name as a slice.
-- `setName(self: *LinkAttrs, name: []const u8) void` -- Copies the name into the fixed buffer (max 15 chars, null-terminated).
+- `setName(self: *LinkAttrs, name: []const u8) void` -- Copies the name into the fixed buffer. A name of more than 15 bytes is cut and sets `name_truncated`; requests then fail with `NameTooLong`.
 - `getAlias(self: *const LinkAttrs) []const u8` -- Returns the alias as a slice.
 
 ### `LinkStatistics` (`LinkStatistics64`)
@@ -780,7 +781,7 @@ Represents an IP address assigned to an interface.
 **Methods:**
 
 - `getLabel(self: *const Addr) []const u8`
-- `setLabel(self: *Addr, lbl: []const u8) void`
+- `setLabel(self: *Addr, lbl: []const u8) void` -- A label of more than 15 bytes is cut and sets `label_truncated`; requests then fail with `LabelTooLong`.
 - `eql(self: *const Addr, other: *const Addr) bool` -- Compares IP and prefix length.
 - `family(self: *const Addr) u8` -- Returns `FAMILY_V4` or `FAMILY_V6`.
 - `ipNet(self: *const Addr) IPNet` -- Extracts the `IPNet` (ip + prefix_len).
@@ -809,6 +810,7 @@ Represents a kernel routing table entry.
 | `scope`      | `Scope`         | `.universe`  | Route scope |
 | `dst`        | `?IPNet`        | `null`       | Destination network; null means default route |
 | `src`        | `?Address`      | `null`       | Preferred source address |
+| `src_net`    | `?IPNet`        | `null`       | Source prefix packets must match (IPv6 only) |
 | `gw`         | `?Address`      | `null`       | Gateway address |
 | `protocol`   | `RouteProtocol` | `.boot`      | Who originated the route |
 | `priority`   | `u32`           | `0`          | Route metric / priority |
@@ -825,7 +827,7 @@ Represents a kernel routing table entry.
 
 **Methods:**
 
-- `eql(self: *const Route, other: *const Route) bool` -- Compares link_index, dst, gw, scope, protocol, and table.
+- `eql(self: *const Route, other: *const Route) bool` -- Compares the routing fields, nexthops and encapsulation; of the metrics only `hoplimit`, and no preference, lifetime or cache info.
 - `setMultipath(self: *Route, nexthops: []const NexthopInfo) error{TooManyNexthops}!void` -- Sets the multipath nexthops (at most 16).
 - `getMultipath(self: *const Route) []const NexthopInfo` -- The multipath nexthops.
 
@@ -836,6 +838,7 @@ Represents a nexthop object or group.
 | Field        | Type                     | Default  | Description |
 |--------------|--------------------------|----------|-------------|
 | `id`         | `u32`                    | `0`      | Nexthop id; 0 = kernel-assigned on add |
+| `family`     | `u8`                     | `0`      | Address family; 0 = from the gateway, IPv4 without one |
 | `blackhole`  | `bool`                   | `false`  | Drop packets |
 | `oif`        | `u32`                    | `0`      | Output interface index |
 | `gateway`    | `?Address`               | `null`   | Gateway address |

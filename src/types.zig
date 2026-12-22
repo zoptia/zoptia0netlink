@@ -92,6 +92,9 @@ pub const LinkAttrs = struct {
     tx_qlen: i32 = -1,
     name: [16]u8 = @splat(0),
     name_len: u8 = 0,
+    // Set by setName when the name did not fit. Requests built from such
+    // attributes fail with error.NameTooLong.
+    name_truncated: bool = false,
     hardware_addr: ?[6]u8 = null,
     flags: u32 = 0,
     raw_flags: u32 = 0,
@@ -367,6 +370,8 @@ pub const LinkAttrs = struct {
     gre_link: u32 = 0,
     gre_ttl: u8 = 0,
     gre_tos: u8 = 0,
+    // Path MTU discovery. Always sent: the default of 0 turns it off, while
+    // the kernel would turn it on for a tunnel created without the attribute.
     gre_pmtudisc: u8 = 0,
     gre_encap_type: u16 = 0,
     gre_encap_flags: u16 = 0,
@@ -400,7 +405,7 @@ pub const LinkAttrs = struct {
     netkit_tailroom: u16 = 0,
     // Query-only: whether this is the primary device of the pair.
     netkit_primary: bool = false,
-    // Peer device settings applied on creation (netkit).
+    // Peer device settings applied on creation (veth and netkit).
     peer: ?PeerAttrs = null,
 
     // TUN/TAP-specific (used when link_type == .tuntap).
@@ -465,11 +470,14 @@ pub const LinkAttrs = struct {
         return self.name[0..self.name_len];
     }
 
+    // Keeps at most IFNAMSIZ-1 bytes of `name`; a longer one also sets
+    // name_truncated, which makes linkAdd and linkModify fail.
     pub fn setName(self: *LinkAttrs, name: []const u8) void {
         const len = @min(name.len, self.name.len - 1);
         @memcpy(self.name[0..len], name[0..len]);
         self.name[len] = 0;
         self.name_len = @intCast(len);
+        self.name_truncated = len < name.len;
     }
 
     // Like setName, but fails instead of truncating a name the kernel cannot
@@ -880,6 +888,8 @@ pub const LinkXdp = struct {
 pub const PeerAttrs = struct {
     name: [16]u8 = @splat(0),
     name_len: u8 = 0,
+    // Set by setName when the name did not fit, like LinkAttrs.name_truncated.
+    name_truncated: bool = false,
     mtu: u32 = 0,
     num_tx_queues: u32 = 0,
     num_rx_queues: u32 = 0,
@@ -897,11 +907,14 @@ pub const PeerAttrs = struct {
         return self.name[0..self.name_len];
     }
 
+    // Keeps at most IFNAMSIZ-1 bytes of `name`; a longer one also sets
+    // name_truncated, which makes linkAdd fail.
     pub fn setName(self: *PeerAttrs, name: []const u8) void {
         const len = @min(name.len, self.name.len - 1);
         @memcpy(self.name[0..len], name[0..len]);
         self.name[len] = 0;
         self.name_len = @intCast(len);
+        self.name_truncated = len < name.len;
     }
 };
 
@@ -1051,6 +1064,9 @@ pub const Addr = struct {
     prefix_len: u8,
     label: [16]u8 = @splat(0),
     label_len: u8 = 0,
+    // Set by setLabel when the label did not fit. Requests for such an address
+    // fail with error.LabelTooLong.
+    label_truncated: bool = false,
     flags: u32 = 0,
     scope: u8 = 0,
     peer: ?IPNet = null,
@@ -1082,11 +1098,13 @@ pub const Addr = struct {
         return self.label[0..self.label_len];
     }
 
+    // Keeps at most 15 bytes of `lbl`; a longer one also sets label_truncated.
     pub fn setLabel(self: *Addr, lbl: []const u8) void {
         const len = @min(lbl.len, self.label.len - 1);
         @memcpy(self.label[0..len], lbl[0..len]);
         self.label[len] = 0;
         self.label_len = @intCast(len);
+        self.label_truncated = len < lbl.len;
     }
 
     pub fn eql(self: *const Addr, other: *const Addr) bool {
@@ -1195,7 +1213,8 @@ pub const NexthopInfo = struct {
     link_index: i32 = 0,
     // Weight minus one, as the kernel stores it.
     hops: u8 = 0,
-    // Mask of RTNH_F_*.
+    // Mask of RTNH_F_*. State the kernel reports here (dead, link down,
+    // offloaded, trapping) is not sent back.
     flags: u8 = 0,
     gw: ?nl.Address = null,
     // Gateway of a different address family than the route (RTA_VIA).
@@ -1262,7 +1281,12 @@ pub const Route = struct {
     iif_index: i32 = 0,
     scope: Scope = .universe,
     dst: ?IPNet = null,
+    // Preferred source address of packets sent through the route
+    // (RTA_PREFSRC), what `ip route` calls src.
     src: ?nl.Address = null,
+    // Source prefix packets must match to use the route (RTA_SRC), what
+    // `ip route` calls from. IPv6 only: the kernel refuses it for IPv4.
+    src_net: ?IPNet = null,
     gw: ?nl.Address = null,
     protocol: RouteProtocol = .boot,
     priority: u32 = 0,
@@ -1270,7 +1294,8 @@ pub const Route = struct {
     table: u32 = nl.RT_TABLE_MAIN,
     type_: u8 = nl.RTN_UNICAST,
     tos: u8 = 0,
-    // Mask of RTNH_F_* and, in listed routes, RTM_F_*.
+    // Mask of RTNH_F_* and, in listed routes, RTM_F_*. State the kernel
+    // reports here (dead, link down, offloaded, trapping) is not sent back.
     flags: u32 = 0,
     // Incoming label of an MPLS route; makes the route an AF_MPLS route
     // when there is no `dst`.
@@ -1284,7 +1309,9 @@ pub const Route = struct {
     realm: u32 = 0,
     // IPv6 router preference (RTA_PREF): 0 medium, 1 high, 3 low.
     pref: ?u8 = null,
-    // Route metrics (RTA_METRICS); 0 = unset. Times are in milliseconds.
+    // Route metrics (RTA_METRICS) as the kernel stores them; 0 = unset.
+    // `rtt` is in eighths and `rttvar` in quarters of a millisecond,
+    // `rto_min` in milliseconds.
     mtu: u32 = 0,
     window: u32 = 0,
     rtt: u32 = 0,
@@ -1310,7 +1337,8 @@ pub const Route = struct {
     metrics_lock: u32 = 0,
     mtu_lock: bool = false,
     rto_min_lock: bool = false,
-    // RTA_EXPIRES: lifetime of the route in seconds; null = not set.
+    // RTA_EXPIRES: remaining lifetime of the route in seconds; null = no
+    // limit, 0 = expires at once (or has less than a second left).
     expires: ?u32 = null,
     // Reference counts and timers of the route (RTA_CACHEINFO); query-only.
     cache_info: ?RouteCacheInfo = null,
@@ -1322,6 +1350,9 @@ pub const Route = struct {
     // example an IPv4 route through an IPv6 nexthop.
     via: ?nl.Address = null,
     // Id of a nexthop object or group to route through (RTA_NH_ID); 0 = unset.
+    // A listed route also has the gateways, interface and encapsulation of
+    // the nexthop; the kernel refuses them together with an id, so requests
+    // for a route with an id leave them out.
     nh_id: u32 = 0,
     // Multipath nexthops (RTA_MULTIPATH); use setMultipath/getMultipath.
     multipath: [max_multipath]NexthopInfo = @splat(.{}),
@@ -1381,6 +1412,7 @@ pub const Route = struct {
             self.iif_index == other.iif_index and
             dst_eq and
             optAddressEql(self.src, other.src) and
+            std.meta.eql(self.src_net, other.src_net) and
             optAddressEql(self.gw, other.gw) and
             optAddressEql(self.via, other.via) and
             self.scope == other.scope and
@@ -1453,7 +1485,8 @@ pub const max_nexthop_group = 32;
 pub const NexthopGroupMember = struct {
     // Id of an existing nexthop to include in the group.
     id: u32 = 0,
-    // Relative weight, 1-256. Zero is treated as 1.
+    // Relative weight. Zero is treated as 1. Older kernels refuse weights
+    // above 256.
     weight: u16 = 0,
 };
 
@@ -1471,6 +1504,9 @@ pub const NexthopResilientGroup = struct {
 pub const Nexthop = struct {
     // 0 lets the kernel pick an id on creation.
     id: u32 = 0,
+    // Address family. 0 takes it from the gateway, or IPv4 without one, so
+    // an IPv6 nexthop without a gateway has to name it. Ignored for a group.
+    family: u8 = 0,
     blackhole: bool = false,
     oif: u32 = 0,
     gateway: ?nl.Address = null,

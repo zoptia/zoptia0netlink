@@ -137,12 +137,13 @@ pub const BridgeVlanOptions = struct {
 
 // A VLAN change of a bridge or bridge port: either a VLAN (or the range
 // vid..vid_end when `vid_end` is not 0) with its flags, or, when `tun_id` is
-// not 0, the mapping of a VLAN to a tunnel id (of the ranges vid..vid_end to
-// tun_id..tun_id_end when `tun_id_end` is not 0).
+// not null, the mapping of a VLAN to a tunnel id (of the ranges vid..vid_end
+// to tun_id..tun_id_end when either end is not 0; the kernel refuses ranges of
+// different lengths). 0 is a valid tunnel id.
 pub const BridgeVlanChange = struct {
     vid: u16,
     vid_end: u16 = 0,
-    tun_id: u32 = 0,
+    tun_id: ?u32 = null,
     tun_id_end: u32 = 0,
     pvid: bool = false,
     untagged: bool = false,
@@ -291,12 +292,12 @@ pub fn buildVlanModifyRequest(req: *nl.NetlinkRequest, link_index: i32, change: 
     if (change.master) flags |= BRIDGE_FLAGS_MASTER;
     if (flags != 0) n = putAttr(&spec, n, IFLA_BRIDGE_FLAGS, &nl.uint16Attr(flags));
 
-    if (change.tun_id != 0) {
-        if (change.tun_id_end != 0) {
-            n = putTunnelInfo(&spec, n, change.tun_id, change.vid, BRIDGE_VLAN_INFO_RANGE_BEGIN);
+    if (change.tun_id) |tun_id| {
+        if (change.vid_end != 0 or change.tun_id_end != 0) {
+            n = putTunnelInfo(&spec, n, tun_id, change.vid, BRIDGE_VLAN_INFO_RANGE_BEGIN);
             n = putTunnelInfo(&spec, n, change.tun_id_end, change.vid_end, BRIDGE_VLAN_INFO_RANGE_END);
         } else {
-            n = putTunnelInfo(&spec, n, change.tun_id, change.vid, 0);
+            n = putTunnelInfo(&spec, n, tun_id, change.vid, 0);
         }
     } else {
         var info = BridgeVlanInfo{ .vid = change.vid };

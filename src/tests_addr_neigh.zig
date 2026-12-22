@@ -3,6 +3,7 @@ const testing = std.testing;
 const linux = std.os.linux;
 const nl = @import("nl.zig");
 const types = @import("types.zig");
+const nexthop = @import("nexthop.zig");
 const addr = @import("addr.zig");
 const neigh = @import("neigh.zig");
 const link = @import("link.zig");
@@ -1568,4 +1569,59 @@ test "managed neighbor reports its extended flag" {
     defer testing.allocator.free(dump);
     const n = findNeigh(dump, entry.ip) orelse return error.TestExpectedNeighbor;
     try testing.expect(n.flags_ext & neigh.NTF_EXT_MANAGED != 0);
+}
+
+test "a master filter accepts neighbors, which do not name their master" {
+    const filter = neigh.NeighFilter{ .master_index = 5 };
+    try testing.expect(filter.matches(&.{ .family = nl.FAMILY_V4, .link_index = 3 }));
+    try testing.expect(filter.matches(&.{ .family = neigh.AF_BRIDGE, .link_index = 3, .master_index = 5 }));
+    try testing.expect(!filter.matches(&.{ .family = neigh.AF_BRIDGE, .link_index = 3, .master_index = 6 }));
+    try testing.expect(!filter.matches(&.{ .family = neigh.AF_BRIDGE, .link_index = 3 }));
+}
+
+test "neighListExecute filters neighbors by master" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
+    defer sock.close();
+    const bridge = try addLink(&sock, "zt_nmbr", "bridge", &.{});
+    defer delLink(&sock, bridge);
+    const port = try addLink(&sock, "zt_nmp0", "dummy", &.{});
+    defer delLink(&sock, port);
+    const other = try addLink(&sock, "zt_nmp1", "dummy", &.{});
+    defer delLink(&sock, other);
+    try link.linkSetMaster(&sock, port, bridge);
+
+    const inside = v4(198, 51, 100, 21);
+    const outside = v4(198, 51, 100, 22);
+    const mac = [6]u8{ 0x02, 0xfd, 0xb0, 0, 0, 2 };
+    try neigh.neighAdd(&sock, &.{ .link_index = port, .state = nl.NUD_PERMANENT, .ip = inside, .hardware_addr = mac });
+    try neigh.neighAdd(&sock, &.{ .link_index = other, .state = nl.NUD_PERMANENT, .ip = outside, .hardware_addr = mac });
+
+    const dump = try neigh.neighListExecute(&sock, .{ .family = nl.FAMILY_V4, .master_index = bridge }, testing.allocator);
+    defer testing.allocator.free(dump);
+    try testing.expect(findNeigh(dump, inside) != null);
+    for (dump) |n| try testing.expectEqual(port, n.link_index);
+}
+
+test "nexthop weights above 256 are read in full" {
+    var req = nl.NetlinkRequest.init(nl.RTM_NEWNEXTHOP, 0);
+    req.addData(std.mem.asBytes(&nl.NhMsg{}));
+    const entries = [_]nl.NexthopGrp{
+        .{ .id = 1, .weight = 43, .weight_high = 1 },
+        .{ .id = 2, .weight = 255, .weight_high = 255 },
+    };
+    var attr = nl.RtAttr.init(testing.allocator, nl.NHA_GROUP, std.mem.sliceAsBytes(&entries));
+    defer attr.deinit();
+    req.addRtAttr(&attr);
+    const group = nexthop.parseNexthopMsg(req.data_buf[0..req.data_len]).?;
+    try testing.expectEqual(@as(u16, 300), group.getGroup()[0].weight);
+    try testing.expectEqual(@as(u16, 65535), group.getGroup()[1].weight);
+}
+
+test "a nexthop without a gateway carries its own family" {
+    const nh = types.Nexthop{ .id = 9, .oif = 2, .family = nl.FAMILY_V6 };
+    var req = nl.NetlinkRequest.init(nl.RTM_NEWNEXTHOP, nl.NLM_F_CREATE);
+    try nexthop.buildNewNexthopRequest(&req, &nh);
+    try testing.expectEqual(nl.FAMILY_V6, req.data_buf[0]);
+    try testing.expectEqual(nl.FAMILY_V6, nexthop.parseNexthopMsg(req.data_buf[0..req.data_len]).?.family);
 }

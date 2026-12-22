@@ -8,6 +8,7 @@ const encap = @import("route_encap.zig");
 const link = @import("link.zig");
 const addr = @import("addr.zig");
 const rule = @import("rule.zig");
+const nexthop = @import("nexthop.zig");
 const Route = types.Route;
 const Encap = types.Encap;
 const AttrWriter = encap.AttrWriter;
@@ -1109,11 +1110,12 @@ test "parseRouteMsg keeps a permanent route free of a lifetime" {
     try testing.expect(r.cache_info != null);
     try testing.expectEqual(@as(?u8, 3), r.pref);
 
-    // An error route reports a negative remaining lifetime.
+    // A route that has expired but still exists reports a negative remaining
+    // lifetime. It is not a permanent route.
     m.init(.{ .family = nl.FAMILY_V6 });
     m.w.put(nl.RTA_CACHEINFO, std.mem.asBytes(&types.RouteCacheInfo{ .expires = -500 }));
     r = route.parseRouteMsg(m.bytes());
-    try testing.expectEqual(@as(?u32, null), r.expires);
+    try testing.expectEqual(@as(?u32, 0), r.expires);
     try testing.expectEqual(@as(i32, -500), r.cache_info.?.expires);
 
     // A cache info of the wrong size is skipped.
@@ -1121,6 +1123,46 @@ test "parseRouteMsg keeps a permanent route free of a lifetime" {
     m.w.put(nl.RTA_CACHEINFO, &@as([31]u8, @splat(1)));
     r = route.parseRouteMsg(m.bytes());
     try testing.expectEqual(@as(?types.RouteCacheInfo, null), r.cache_info);
+}
+
+test "a source prefix is sent and read as RTA_SRC, apart from the preferred source" {
+    const wanted = Route{
+        .dst = try types.parseIPNet("2001:db8:1::/64"),
+        .src_net = try types.parseIPNet("2001:db8:2::/48"),
+        .src = try types.parseIP("2001:db8:2::1"),
+    };
+    var req = try buildAdd(&wanted);
+    try testing.expectEqual(@as(u8, 48), headerOf(&req).src_len);
+    try testing.expectEqualSlices(u8, wanted.src_net.?.ip.toBytes(), findAttr(attrsOf(&req), nl.RTA_SRC).?);
+    try testing.expectEqualSlices(u8, wanted.src.?.toBytes(), findAttr(attrsOf(&req), nl.RTA_PREFSRC).?);
+    const got = try roundTrip(&wanted);
+    try testing.expect(got.eql(&wanted));
+    var without = got;
+    without.src_net = null;
+    try testing.expect(!got.eql(&without));
+
+    try testing.expectEqual(nl.FAMILY_V6, route.routeFamily(&.{ .src_net = wanted.src_net }));
+    try testing.expectError(error.FamilyMismatch, buildAdd(&.{ .dst = net4(10, 0, 0, 0, 8), .src_net = wanted.src_net }));
+
+    // For IPv4 it is the source address of a lookup.
+    var m = MsgBuilder{};
+    m.init(.{ .family = nl.FAMILY_V4, .dst_len = 32, .src_len = 32 });
+    m.w.put(nl.RTA_SRC, &.{ 10, 0, 0, 9 });
+    const looked_up = route.parseRouteMsg(m.bytes());
+    try testing.expect(looked_up.src.?.eql(.{ .v4 = .{ 10, 0, 0, 9 } }));
+    try testing.expect(looked_up.src_net == null);
+}
+
+test "state flags of routes and nexthops are not sent" {
+    var r = Route{
+        .dst = net4(10, 0, 0, 0, 8),
+        .flags = types.RTNH_F_ONLINK | types.RTNH_F_DEAD | types.RTNH_F_LINKDOWN | types.RTNH_F_OFFLOAD |
+            types.RTNH_F_TRAP | route.RTM_F_OFFLOAD | route.RTM_F_TRAP | route.RTM_F_OFFLOAD_FAILED | route.RTM_F_CLONED,
+    };
+    try r.setMultipath(&.{.{ .link_index = 1, .flags = types.RTNH_F_ONLINK | types.RTNH_F_LINKDOWN | types.RTNH_F_DEAD }});
+    const got = try roundTrip(&r);
+    try testing.expectEqual(types.RTNH_F_ONLINK | route.RTM_F_CLONED, got.flags);
+    try testing.expectEqual(types.RTNH_F_ONLINK, got.getMultipath()[0].flags);
 }
 
 test "parseRouteMsg reads an MPLS route the way the kernel dumps it" {
@@ -2894,4 +2936,159 @@ test "seg6local End.BPF attaches a program" {
     try testing.expectEqualStrings("zt_end", local.bpf.?.getName());
     // The kernel reports the id of the program in place of the descriptor.
     try testing.expect(local.bpf.?.fd != 0);
+}
+
+// Replace the route with priority `priority` by itself as listed, check that
+// this changes nothing but the state flags, and delete it as listed.
+fn expectListedRouteReusable(sock: *nl.NetlinkSocket, family: u8, priority: u32) !Route {
+    const filter = Route{ .priority = priority, .table = nl.RT_TABLE_UNSPEC };
+    const mask = route.RouteFilterMask{ .priority = true, .table = true };
+    const before = try route.routeListFilteredMask(sock, family, &filter, mask, testing.allocator);
+    defer testing.allocator.free(before);
+    try testing.expectEqual(@as(usize, 1), before.len);
+    try route.routeReplace(sock, &before[0]);
+    {
+        const after = try route.routeListFilteredMask(sock, family, &filter, mask, testing.allocator);
+        defer testing.allocator.free(after);
+        try testing.expectEqual(@as(usize, 1), after.len);
+        try testing.expect(after[0].eql(&before[0]));
+    }
+    try route.routeDel(sock, &before[0]);
+    const gone = try route.routeListFilteredMask(sock, family, &filter, mask, testing.allocator);
+    defer testing.allocator.free(gone);
+    try testing.expectEqual(@as(usize, 0), gone.len);
+    return before[0];
+}
+
+test "a listed route through a nexthop object can be replaced and deleted" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
+    defer sock.close();
+
+    const dev = try addDummy(&sock, "zt_rnh0", .{ 10, 239, 0, 1 }, "2001:db8:239::1");
+    defer link.linkDel(&sock, dev) catch {};
+
+    const gw4 = nl.Address{ .v4 = .{ 10, 239, 0, 2 } };
+    const gw6 = try types.parseIP("2001:db8:239::2");
+    nexthop.nexthopAdd(&sock, &.{ .id = 2391, .oif = @intCast(dev), .gateway = gw4 }) catch |err| {
+        if (unsupported(&sock)) return error.SkipZigTest;
+        return err;
+    };
+    try nexthop.nexthopAdd(&sock, &.{ .id = 2392, .oif = @intCast(dev), .gateway = gw6 });
+    // An IPv6 nexthop without a gateway has to name its family.
+    try nexthop.nexthopAdd(&sock, &.{ .id = 2393, .oif = @intCast(dev), .family = nl.FAMILY_V6 });
+    var group = types.Nexthop{ .id = 2394 };
+    try group.setGroup(&.{ .{ .id = 2391 }, .{ .id = 2392 } });
+    try nexthop.nexthopAdd(&sock, &group);
+
+    const net = net4(192, 0, 2, 0, 24);
+    const net6 = try types.parseIPNet("2001:db8:1004::/64");
+    try route.routeAdd(&sock, &.{ .dst = net, .nh_id = 2391, .priority = 23901 });
+    const v4 = try expectListedRouteReusable(&sock, nl.FAMILY_V4, 23901);
+    try testing.expectEqual(@as(u32, 2391), v4.nh_id);
+    // The listing describes the nexthop as well.
+    try testing.expect(v4.gw.?.eql(gw4));
+    try testing.expectEqual(dev, v4.link_index);
+
+    try route.routeAdd(&sock, &.{ .dst = net6, .nh_id = 2392, .priority = 23902 });
+    _ = try expectListedRouteReusable(&sock, nl.FAMILY_V6, 23902);
+    try route.routeAdd(&sock, &.{ .dst = net, .nh_id = 2394, .priority = 23904 });
+    const multi = try expectListedRouteReusable(&sock, nl.FAMILY_V4, 23904);
+    try testing.expectEqual(@as(u8, 2), multi.multipath_len);
+
+    // A default route has only its family field to tell it is IPv6.
+    try route.routeAdd(&sock, &.{ .family = nl.FAMILY_V6, .nh_id = 2392, .priority = 23905 });
+    _ = try expectListedRouteReusable(&sock, nl.FAMILY_V6, 23905);
+
+    // Replacing a listed gateway-less nexthop keeps its family.
+    try route.routeAdd(&sock, &.{ .dst = net6, .nh_id = 2393, .priority = 23903 });
+    const nexthops = try nexthop.nexthopList(&sock, testing.allocator);
+    defer testing.allocator.free(nexthops);
+    var replaced = false;
+    for (nexthops) |*nh| {
+        if (nh.id != 2393) continue;
+        try testing.expectEqual(nl.FAMILY_V6, nh.family);
+        try nexthop.nexthopReplace(&sock, nh);
+        replaced = true;
+    }
+    try testing.expect(replaced);
+    _ = try expectListedRouteReusable(&sock, nl.FAMILY_V6, 23903);
+}
+
+test "a listed route whose link is down can be replaced and deleted" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
+    defer sock.close();
+
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_rdown0");
+    attrs.link_type = .veth;
+    link.linkAdd(&sock, &attrs) catch |err| {
+        if (unsupported(&sock)) return error.SkipZigTest;
+        return err;
+    };
+    const dev = (try link.linkByName(&sock, "zt_rdown0")).index;
+    defer link.linkDel(&sock, dev) catch {};
+    // The other end stays down, so this one has no carrier.
+    try link.linkSetUp(&sock, dev);
+    try addr.addrAdd(&sock, dev, &.{ .ip = .{ .v4 = .{ 10, 240, 0, 1 } }, .prefix_len = 24 });
+    const other = try addDummy(&sock, "zt_rdown1", .{ 10, 241, 0, 1 }, null);
+    defer link.linkDel(&sock, other) catch {};
+
+    const gw = nl.Address{ .v4 = .{ 10, 240, 0, 2 } };
+    try route.routeAdd(&sock, &.{ .dst = net4(192, 0, 2, 0, 24), .gw = gw, .priority = 24001 });
+    const single = try expectListedRouteReusable(&sock, nl.FAMILY_V4, 24001);
+    try testing.expect(single.flags & types.RTNH_F_LINKDOWN != 0);
+
+    var multi = Route{ .dst = net4(192, 0, 2, 0, 24), .priority = 24002 };
+    try multi.setMultipath(&.{ .{ .gw = gw }, .{ .gw = .{ .v4 = .{ 10, 241, 0, 2 } }, .hops = 3 } });
+    try route.routeAdd(&sock, &multi);
+    const listed = try expectListedRouteReusable(&sock, nl.FAMILY_V4, 24002);
+    try testing.expect(listed.getMultipath()[0].flags & types.RTNH_F_LINKDOWN != 0);
+}
+
+test "a source-specific IPv6 route can be added, replaced and deleted" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
+    defer sock.close();
+
+    const dev = try addDummy(&sock, "zt_rfrom0", null, "2001:db8:242::1");
+    defer link.linkDel(&sock, dev) catch {};
+
+    const wanted = Route{
+        .family = nl.FAMILY_V6,
+        .src_net = try types.parseIPNet("2001:db8:77::/48"),
+        .gw = try types.parseIP("2001:db8:242::2"),
+        .link_index = dev,
+        .priority = 24201,
+    };
+    route.routeAdd(&sock, &wanted) catch |err| {
+        // The kernel may be built without IPv6 subtrees.
+        if (sock.last_errno == 22) return error.SkipZigTest;
+        return err;
+    };
+    const got = try expectListedRouteReusable(&sock, nl.FAMILY_V6, 24201);
+    try testing.expect(got.src_net.?.eql(&wanted.src_net.?));
+    try testing.expect(got.src == null);
+}
+
+test "a listed route that has expired is not taken for a permanent one" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
+    defer sock.close();
+
+    const dev = try addDummy(&sock, "zt_rexp0", null, "2001:db8:243::1");
+    defer link.linkDel(&sock, dev) catch {};
+    const dst = try types.parseIPNet("2001:db8:1005::/64");
+    try route.routeAdd(&sock, &.{ .link_index = dev, .dst = dst, .expires = 0 });
+
+    // The kernel keeps an expired route until its next garbage collection.
+    const pause = linux.timespec{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&pause, null);
+    const routes = try routesTo(&sock, nl.FAMILY_V6, dst, dev, nl.RT_TABLE_MAIN);
+    defer testing.allocator.free(routes);
+    for (routes) |r| {
+        try testing.expect(r.cache_info.?.expires < 0);
+        try testing.expectEqual(@as(?u32, 0), r.expires);
+    }
 }

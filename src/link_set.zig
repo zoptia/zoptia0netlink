@@ -7,6 +7,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const nl = @import("nl.zig");
+const types = @import("types.zig");
 const native_endian = @import("builtin").target.cpu.arch.endian();
 
 pub const LinkSetError = error{
@@ -216,14 +217,8 @@ pub const MacvlanKind = enum {
     macvtap,
 };
 
-// The values are the kernel's MACVLAN_MODE_* bits.
-pub const MacvlanMode = enum(u32) {
-    private = 1,
-    vepa = 2,
-    bridge = 4,
-    passthru = 8,
-    source = 16,
-};
+// The kernel refuses .default, which names no mode, in linkSetMacvlanMode.
+pub const MacvlanMode = types.MacvlanMode;
 
 // Flags of a bridge port, as reported in IFLA_PROTINFO.
 pub const Protinfo = struct {

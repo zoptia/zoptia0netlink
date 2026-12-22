@@ -132,7 +132,10 @@ pub const NeighFilter = struct {
     // NTF_* flags; an entry matches when it has all of them. NTF_PROXY
     // lists the neighbor proxies instead of the neighbors.
     flags: u8 = 0,
-    // Entries of ports enslaved to this bridge or other master.
+    // Entries of links enslaved to this bridge or other master. The kernel
+    // applies this filter. IPv4 and IPv6 neighbors do not name their master
+    // and are passed on as the kernel selected them; of the FDB entries only
+    // those that name it are listed.
     master_index: i32 = 0,
     vlan: u16 = 0,
     vni: u32 = 0,
@@ -143,7 +146,8 @@ pub const NeighFilter = struct {
         if (self.state != 0 and neigh.state & self.state == 0) return false;
         if (self.type_ != 0 and neigh.type_ != self.type_) return false;
         if (self.flags != 0 and neigh.flags & self.flags != self.flags) return false;
-        if (self.master_index != 0 and neigh.master_index != self.master_index) return false;
+        const names_master = neigh.family == AF_BRIDGE or neigh.master_index != 0;
+        if (self.master_index != 0 and names_master and neigh.master_index != self.master_index) return false;
         if (self.vlan != 0 and neigh.vlan != self.vlan) return false;
         if (self.vni != 0 and neigh.vni != self.vni) return false;
         return true;

@@ -292,10 +292,21 @@ pub fn enter(ns_fd: fd_t) NamespaceError!void {
 // unshare moves the calling thread into a new, empty network namespace (it
 // holds only a loopback device, which is down) and returns a handle to it.
 // The thread stays in the new namespace; use `create` to get a new namespace
-// without leaving the current one.
+// without leaving the current one. On failure the thread is still in the
+// namespace it started in, except for error.NamespaceRestoreFailed.
 pub fn unshare() NamespaceError!fd_t {
-    try unshareNet();
-    return openCurrent();
+    var sw = try Switch.begin();
+    unshareNet() catch |err| {
+        // The thread has not moved.
+        close(sw.original);
+        return err;
+    };
+    const new_fd = openCurrent() catch |err| {
+        try sw.restore();
+        return err;
+    };
+    close(sw.original);
+    return new_fd;
 }
 
 fn unshareNet() NamespaceError!void {

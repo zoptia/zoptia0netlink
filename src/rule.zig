@@ -95,6 +95,9 @@ pub const Rule = struct {
     sport: ?RulePortRange = null,
     ip_proto: u8 = 0,
     uid_range: ?RuleUidRange = null,
+    // Look up the table of the VRF the packet belongs to (`ip rule add
+    // l3mdev`); such a rule has no table of its own.
+    l3mdev: bool = false,
     // Originator of the rule (RTPROT_*).
     protocol: u8 = 0,
     // Rule action (FR_ACT_*); 0 means "look up the table".
@@ -135,6 +138,7 @@ pub const Rule = struct {
             std.meta.eql(self.priority, other.priority) and
             self.family == other.family and
             self.invert == other.invert and
+            self.l3mdev == other.l3mdev and
             self.tos == other.tos and
             normalizedAction(self.type_) == normalizedAction(other.type_) and
             self.ip_proto == other.ip_proto and
@@ -345,10 +349,9 @@ pub fn buildRuleRequest(req: *nl.NetlinkRequest, rule: *const Rule) error{Family
         addAttr(req, FRA_TUN_ID, &buf);
     }
     if (rule.table >= 256) addAttr(req, FRA_TABLE, &nl.uint32Attr(rule.table));
-    if (rule.table > 0) {
-        if (rule.suppress_prefixlen) |len| addAttr(req, FRA_SUPPRESS_PREFIXLEN, &nl.uint32Attr(len));
-        if (rule.suppress_ifgroup) |group| addAttr(req, FRA_SUPPRESS_IFGROUP, &nl.uint32Attr(group));
-    }
+    if (rule.suppress_prefixlen) |len| addAttr(req, FRA_SUPPRESS_PREFIXLEN, &nl.uint32Attr(len));
+    if (rule.suppress_ifgroup) |group| addAttr(req, FRA_SUPPRESS_IFGROUP, &nl.uint32Attr(group));
+    if (rule.l3mdev) addAttr(req, FRA_L3MDEV, &nl.uint8Attr(1));
     // The name buffers always hold a terminating zero after the name.
     if (rule.iif_name_len > 0) addAttr(req, FRA_IIFNAME, rule.iif_name[0 .. rule.iif_name_len + 1]);
     if (rule.oif_name_len > 0) addAttr(req, FRA_OIFNAME, rule.oif_name[0 .. rule.oif_name_len + 1]);
@@ -451,6 +454,9 @@ pub fn parseRuleMsg(data: []const u8) ?Rule {
             },
             FRA_UID_RANGE => {
                 if (d.len >= 8) rule.uid_range = .{ .start = nl.readUint32(d), .end = nl.readUint32(d[4..]) };
+            },
+            FRA_L3MDEV => {
+                if (d.len >= 1) rule.l3mdev = d[0] != 0;
             },
             FRA_PROTOCOL => {
                 if (d.len >= 1) rule.protocol = d[0];

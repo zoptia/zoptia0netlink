@@ -397,75 +397,153 @@ pub const LinkError = LinkAddError;
 // linkAdd adds a new link device.
 // Equivalent to: `ip link add $link`
 //
+// The kernel ignores an alias and an XDP program in a creation request and
+// cannot bring up a veth or netkit peer in it, so linkAdd applies these with
+// further requests. That takes a way to find the link again: an alias or an
+// XDP program needs a link in the current namespace with an index or a full
+// name (not a template such as "veth%d"), or the call fails with
+// error.InvalidArgument. When a further request fails, the new link is
+// deleted again.
+//
 // TUN/TAP devices are not created over netlink: they go through
 // linkAddTuntap, and the queue file descriptors are closed afterwards, so the
-// device must be persistent. Call linkAddTuntap directly to keep the
-// descriptors or to read back a kernel-chosen name.
+// device must be persistent. The generic attributes are applied afterwards,
+// except index, parent_index and the queue counts, which such a device cannot
+// be given. Call linkAddTuntap directly to keep the descriptors or to read
+// back a kernel-chosen name.
 pub fn linkAdd(sock: *nl.NetlinkSocket, attrs: *const types.LinkAttrs) LinkAddError!void {
-    if (attrs.link_type == .tuntap) {
-        var tuntap = attrs.*;
-        try linkAddTuntap(&tuntap, null);
-        if (attrs.mtu == 0 and attrs.master_index == 0) return;
-        const created = try linkByName(sock, tuntap.getName());
-        if (attrs.mtu > 0) try linkSetMTU(sock, created.index, attrs.mtu);
-        if (attrs.master_index != 0) try linkSetMaster(sock, created.index, attrs.master_index);
-        return;
-    }
+    if (attrs.link_type == .tuntap) return addTuntapLink(sock, attrs);
 
-    // A veth peer cannot come up inside the creation request, so it is
-    // brought up afterwards, which takes a name to find it by.
-    const peer_up = attrs.link_type == .veth and attrs.peer != null and attrs.peer.?.up;
+    const findable = attrs.namespace == null and (attrs.index > 0 or isFullName(attrs.getName()));
+    const sets_xdp = if (attrs.xdp) |xdp| (xdp.fd orelse -1) >= 0 else false;
+    const extras = attrs.alias_len > 0 or sets_xdp;
+    if (extras and !findable) return error.InvalidArgument;
+
+    const peer_up = switch (attrs.link_type) {
+        .veth, .netkit => if (attrs.peer) |peer| peer.up else false,
+        else => false,
+    };
+    const peer_name: []const u8 = if (attrs.peer) |*peer| peer.getName() else "";
     if (peer_up) {
-        const peer = attrs.peer.?;
-        if (peer.namespace != null) return error.InvalidArgument;
-        if (peer.name_len == 0 and attrs.name_len == 0) return error.InvalidArgument;
+        if (attrs.peer.?.namespace != null) return error.InvalidArgument;
+        if (!isFullName(peer_name) and !findable) return error.InvalidArgument;
     }
 
     var req = nl.NetlinkRequest.init(nl.RTM_NEWLINK, nl.NLM_F_CREATE | nl.NLM_F_EXCL | nl.NLM_F_ACK);
     try buildLinkAddRequest(&req, attrs);
-    try execute(sock, &req);
+    try req.executeDiscard(sock);
 
-    // The kernel ignores an alias in a creation request.
-    if (attrs.alias_len > 0 and attrs.name_len > 0) {
+    // Deleting either end of a pair deletes both.
+    errdefer if (findable)
+        discardLink(sock, attrs.index, attrs.getName())
+    else
+        discardLink(sock, 0, peer_name);
+
+    if (extras) {
         var set = nl.NetlinkRequest.init(nl.RTM_SETLINK, nl.NLM_F_ACK);
-        const msg = nl.IfInfoMsg{ .family = nl.FAMILY_ALL };
-        set.addData(std.mem.asBytes(&msg));
-        const w = Writer{ .req = &set };
-        w.put(nl.IFLA_IFNAME, attrs.name[0 .. attrs.name_len + 1]);
-        w.put(nl.IFLA_IFALIAS, attrs.getAlias());
-        try execute(sock, &set);
+        const w = putLinkSelector(&set, attrs.index, attrs.getName());
+        if (attrs.alias_len > 0) w.put(nl.IFLA_IFALIAS, attrs.getAlias());
+        putXdp(w, attrs.xdp);
+        try set.executeDiscard(sock);
     }
 
     if (peer_up) {
-        const peer = attrs.peer.?;
-        const peer_index = if (peer.name_len > 0)
-            (try linkByName(sock, peer.getName())).index
+        const peer_index = if (isFullName(peer_name))
+            (try linkByName(sock, peer_name)).index
         else
-            (try linkByName(sock, attrs.getName())).parent_index;
+            (try getLink(sock, attrs.index, attrs.getName())).parent_index;
         try linkSetUp(sock, peer_index);
     }
 }
 
+// Whether `name` is the name a link will have, rather than empty or a
+// template the kernel fills in.
+fn isFullName(name: []const u8) bool {
+    return name.len > 0 and std.mem.indexOfScalar(u8, name, '%') == null;
+}
+
+// Start `req` with an ifinfomsg that selects a link by index, or else by name.
+fn putLinkSelector(req: *nl.NetlinkRequest, index: i32, name: []const u8) Writer {
+    const msg = nl.IfInfoMsg{ .family = nl.FAMILY_ALL, .index = index };
+    req.addData(std.mem.asBytes(&msg));
+    const w = Writer{ .req = req };
+    if (index == 0) w.putString(nl.IFLA_IFNAME, name);
+    return w;
+}
+
+// Delete a link whose setup failed, keeping what the socket recorded about
+// that failure. Nothing more can be done when the deletion fails too.
+fn discardLink(sock: *nl.NetlinkSocket, index: i32, name: []const u8) void {
+    const last_errno = sock.last_errno;
+    const extack_buf = sock.extack_buf;
+    const extack_len = sock.extack_len;
+
+    var req = nl.NetlinkRequest.init(nl.RTM_DELLINK, nl.NLM_F_ACK);
+    _ = putLinkSelector(&req, index, name);
+    req.executeDiscard(sock) catch {};
+
+    sock.last_errno = last_errno;
+    sock.extack_buf = extack_buf;
+    sock.extack_len = extack_len;
+}
+
+fn addTuntapLink(sock: *nl.NetlinkSocket, attrs: *const types.LinkAttrs) LinkAddError!void {
+    var tuntap = attrs.*;
+
+    // What is left to do over netlink once the device exists.
+    var settings = attrs.*;
+    settings.link_type = .device;
+    settings.index = 0;
+    settings.setName("");
+    settings.parent_index = 0;
+    settings.num_tx_queues = 0;
+    settings.num_rx_queues = 0;
+    var req = nl.NetlinkRequest.init(nl.RTM_NEWLINK, nl.NLM_F_ACK);
+    try buildLinkRequest(&req, &settings, .modify);
+    if (req.data_len == @sizeOf(nl.IfInfoMsg) and attrs.flags & settable_flags == 0) {
+        return linkAddTuntap(&tuntap, null);
+    }
+
+    // Without IFF_TUN_EXCL the kernel attaches to an existing device, which
+    // must then survive a failure below.
+    var existed = false;
+    if (isFullName(attrs.getName())) {
+        if (linkByName(sock, attrs.getName())) |_| {
+            existed = true;
+        } else |err| {
+            if (err != error.LinkNotFound) return err;
+            sock.last_errno = 0;
+            sock.extack_len = 0;
+        }
+    }
+
+    try linkAddTuntap(&tuntap, null);
+    errdefer if (!existed) discardLink(sock, 0, tuntap.getName());
+
+    settings.index = (try linkByName(sock, tuntap.getName())).index;
+    req = nl.NetlinkRequest.init(nl.RTM_NEWLINK, nl.NLM_F_ACK);
+    try buildLinkRequest(&req, &settings, .modify);
+    try req.executeDiscard(sock);
+}
+
 // linkModify changes an existing link, found by its index or else by its
 // name, to match `attrs`: every attribute linkAdd would send is applied.
-// Not every link type can change every attribute after creation.
+// Not every link type can change every attribute after creation, and the
+// kernel refuses a request that tries. Attributes that are fixed at creation
+// are left out where they cannot be told from a default: the mode, scrubbing,
+// headroom and tailroom of a netkit pair, and unset peer, VRF, GTP and bareudp
+// settings.
 // Equivalent to: `ip link set $link ...` / `ip link change $link type ...`
 pub fn linkModify(sock: *nl.NetlinkSocket, attrs: *const types.LinkAttrs) LinkAddError!void {
     // TUN/TAP devices are configured through /dev/net/tun, not netlink.
     if (attrs.link_type == .tuntap) return error.InvalidArgument;
 
-    var req = nl.NetlinkRequest.init(nl.RTM_NEWLINK, nl.NLM_F_ACK);
-    try buildLinkAddRequest(&req, attrs);
-    return execute(sock, &req);
-}
+    // Without either, the kernel would change every link of `attrs.group`.
+    if (attrs.index == 0 and attrs.name_len == 0) return error.InvalidArgument;
 
-fn execute(sock: *nl.NetlinkSocket, req: *nl.NetlinkRequest) LinkAddError!void {
-    const result = req.executeAlloc(sock, std.heap.page_allocator) catch |err| switch (err) {
-        error.RequestTooLarge => return error.RequestTooLarge,
-        else => return error.NetlinkError,
-    };
-    for (result) |item| std.heap.page_allocator.free(item);
-    std.heap.page_allocator.free(result);
+    var req = nl.NetlinkRequest.init(nl.RTM_NEWLINK, nl.NLM_F_ACK);
+    try buildLinkRequest(&req, attrs, .modify);
+    return req.executeDiscard(sock);
 }
 
 // Writer appends attributes straight to a request, so nested attributes need
@@ -494,6 +572,15 @@ const Writer = struct {
         std.mem.writeInt(u16, buf[0..2], @intCast(len), native_endian);
         std.mem.writeInt(u16, buf[2..4], attr_type, native_endian);
         @memcpy(buf[4..][0..data.len], data);
+    }
+
+    // A string with its terminating zero.
+    fn putString(self: Writer, attr_type: u16, text: []const u8) void {
+        const len = @sizeOf(nl.RtAttrHdr) + text.len + 1;
+        const buf = self.reserve(len) orelse return;
+        std.mem.writeInt(u16, buf[0..2], @intCast(len), native_endian);
+        std.mem.writeInt(u16, buf[2..4], attr_type, native_endian);
+        @memcpy(buf[4..][0..text.len], text);
     }
 
     // Payload bytes that are not an attribute, such as the ifinfomsg that
@@ -673,11 +760,21 @@ const settable_flags = nl.IFF_UP | nl.IFF_BROADCAST | nl.IFF_LOOPBACK | nl.IFF_P
 // can be created with (up, broadcast, loopback, point-to-point, multicast)
 // are applied. A non-zero master_index enslaves the link in the same request.
 pub fn buildLinkAddRequest(req: *nl.NetlinkRequest, attrs: *const types.LinkAttrs) LinkAddError!void {
-    switch (attrs.link_type) {
+    return buildLinkRequest(req, attrs, .create);
+}
+
+const Purpose = enum { create, modify };
+
+fn buildLinkRequest(req: *nl.NetlinkRequest, attrs: *const types.LinkAttrs, purpose: Purpose) LinkAddError!void {
+    if (attrs.name_truncated or attrs.name_len >= nl.IFNAMSIZ) return error.NameTooLong;
+    if (attrs.peer) |peer| {
+        if (peer.name_truncated or peer.name_len >= nl.IFNAMSIZ) return error.NameTooLong;
+    }
+    if (purpose == .create) switch (attrs.link_type) {
         // These kinds only exist on top of another device.
         .ipvlan, .ipvtap, .ipoib => if (attrs.parent_index == 0) return error.InvalidArgument,
         else => {},
-    }
+    };
 
     var msg = nl.IfInfoMsg{
         .family = nl.FAMILY_ALL,
@@ -691,8 +788,7 @@ pub fn buildLinkAddRequest(req: *nl.NetlinkRequest, attrs: *const types.LinkAttr
 
     if (attrs.parent_index != 0) w.u32v(nl.IFLA_LINK, @bitCast(attrs.parent_index));
 
-    // The name buffer always holds a terminating zero after the name.
-    if (attrs.name_len > 0) w.put(nl.IFLA_IFNAME, attrs.name[0 .. attrs.name_len + 1]);
+    if (attrs.name_len > 0) w.putString(nl.IFLA_IFNAME, attrs.getName());
     if (attrs.alias_len > 0) w.put(nl.IFLA_IFALIAS, attrs.getAlias());
     if (attrs.mtu > 0) w.u32v(nl.IFLA_MTU, attrs.mtu);
     if (attrs.tx_qlen >= 0) w.u32v(nl.IFLA_TXQLEN, @bitCast(attrs.tx_qlen));
@@ -708,19 +804,21 @@ pub fn buildLinkAddRequest(req: *nl.NetlinkRequest, attrs: *const types.LinkAttr
     if (attrs.master_index != 0) w.u32v(nl.IFLA_MASTER, @bitCast(attrs.master_index));
     putNamespace(w, attrs.namespace);
 
-    if (attrs.xdp) |xdp| {
-        if (xdp.fd) |fd| {
-            const nest = w.begin(nl.IFLA_XDP | nl.NLA_F_NESTED);
-            w.u32v(nl.IFLA_XDP_FD, @bitCast(fd));
-            if (xdp.flags != 0) w.u32v(nl.IFLA_XDP_FLAGS, xdp.flags);
-            w.end(nest);
-        }
-    }
+    putXdp(w, attrs.xdp);
 
     // Link info (type-specific)
-    if (attrs.link_type != .device) try putLinkInfo(w, attrs);
+    if (attrs.link_type != .device) try putLinkInfo(w, attrs, purpose);
 
     if (req.overflowed) return error.RequestTooLarge;
+}
+
+fn putXdp(w: Writer, xdp: ?types.LinkXdp) void {
+    const x = xdp orelse return;
+    const fd = x.fd orelse return;
+    const nest = w.begin(nl.IFLA_XDP | nl.NLA_F_NESTED);
+    w.u32v(nl.IFLA_XDP_FD, @bitCast(fd));
+    if (x.flags != 0) w.u32v(nl.IFLA_XDP_FLAGS, x.flags);
+    w.end(nest);
 }
 
 fn putNamespace(w: Writer, namespace: ?types.LinkNamespace) void {
@@ -751,7 +849,8 @@ fn isV6(addr: ?nl.Address) bool {
 
 // IFLA_LINKINFO: the kind name and, for kinds that have any, the nested
 // type-specific attributes.
-fn putLinkInfo(w: Writer, attrs: *const types.LinkAttrs) LinkAddError!void {
+fn putLinkInfo(w: Writer, attrs: *const types.LinkAttrs, purpose: Purpose) LinkAddError!void {
+    const creating = purpose == .create;
     const kind = kindName(attrs);
     if (kind.len == 0) return error.InvalidArgument;
 
@@ -761,7 +860,7 @@ fn putLinkInfo(w: Writer, attrs: *const types.LinkAttrs) LinkAddError!void {
     const data = w.begin(nl.IFLA_INFO_DATA | nl.NLA_F_NESTED);
     switch (attrs.link_type) {
         .vlan => putVlanData(w, attrs),
-        .veth => putVethData(w, attrs),
+        .veth => if (creating or attrs.peer != null) putVethData(w, attrs),
         .bridge => putFields(w, attrs, &bridge_fields),
         .bond => putBondData(w, attrs),
         .macvlan, .macvtap => putMacvlanData(w, attrs),
@@ -776,13 +875,13 @@ fn putLinkInfo(w: Writer, attrs: *const types.LinkAttrs) LinkAddError!void {
         },
         .iptun, .sit, .ip6tnl => try putIptunData(w, attrs),
         .vti => putVtiData(w, attrs),
-        .vrf => w.u32v(IFLA_VRF_TABLE, attrs.vrf_table),
+        .vrf => if (creating or attrs.vrf_table != 0) w.u32v(IFLA_VRF_TABLE, attrs.vrf_table),
         .netkit => {
             var buf: [512]u8 = undefined;
-            const len = try buildNetkitData(&buf, attrs);
+            const len = try buildNetkitData(&buf, attrs, purpose);
             w.raw(buf[0..len]);
         },
-        .gtp => putGtpData(w, attrs),
+        .gtp => putGtpData(w, attrs, purpose),
         .xfrm => {
             if (attrs.parent_index != 0) w.u32v(IFLA_XFRM_LINK, @bitCast(attrs.parent_index));
             if (attrs.xfrm_if_id != 0) w.u32v(IFLA_XFRM_IF_ID, attrs.xfrm_if_id);
@@ -793,8 +892,8 @@ fn putLinkInfo(w: Writer, attrs: *const types.LinkAttrs) LinkAddError!void {
             w.u16v(IFLA_IPOIB_UMCAST, attrs.ipoib_umcast);
         },
         .bareudp => {
-            w.be16(IFLA_BAREUDP_PORT, attrs.bareudp_port);
-            w.be16(IFLA_BAREUDP_ETHERTYPE, attrs.bareudp_ethertype);
+            if (creating or attrs.bareudp_port != 0) w.be16(IFLA_BAREUDP_PORT, attrs.bareudp_port);
+            if (creating or attrs.bareudp_ethertype != 0) w.be16(IFLA_BAREUDP_ETHERTYPE, attrs.bareudp_ethertype);
             putFields(w, attrs, &bareudp_fields);
         },
         .hsr => putFields(w, attrs, &hsr_fields),
@@ -802,6 +901,12 @@ fn putLinkInfo(w: Writer, attrs: *const types.LinkAttrs) LinkAddError!void {
     }
     w.endOrDrop(data);
 
+    // Some kinds refuse a request that names them without their attributes,
+    // and a change without any does not need the kind.
+    if (purpose == .modify and !w.req.overflowed and w.req.data_len == data.?) {
+        w.req.data_len = info.?;
+        return;
+    }
     w.end(info);
 }
 
@@ -838,7 +943,7 @@ fn putVethData(w: Writer, attrs: *const types.LinkAttrs) void {
     const msg = nl.IfInfoMsg{ .family = nl.FAMILY_ALL };
     w.raw(std.mem.asBytes(&msg));
 
-    if (peer.name_len > 0) w.put(nl.IFLA_IFNAME, peer.name[0 .. peer.name_len + 1]);
+    if (peer.name_len > 0) w.putString(nl.IFLA_IFNAME, peer.getName());
 
     const tx_qlen = if (peer.tx_qlen >= 0) peer.tx_qlen else attrs.tx_qlen;
     if (tx_qlen >= 0) w.u32v(nl.IFLA_TXQLEN, @bitCast(tx_qlen));
@@ -1094,10 +1199,14 @@ fn putVtiData(w: Writer, attrs: *const types.LinkAttrs) void {
 // Size of the PDP context hash table of a GTP device created without one.
 const gtp_default_pdp_hashsize = 131072;
 
-fn putGtpData(w: Writer, attrs: *const types.LinkAttrs) void {
+fn putGtpData(w: Writer, attrs: *const types.LinkAttrs, purpose: Purpose) void {
     if (attrs.gtp_fd0) |fd| w.u32v(IFLA_GTP_FD0, @bitCast(fd));
     if (attrs.gtp_fd1) |fd| w.u32v(IFLA_GTP_FD1, @bitCast(fd));
-    w.u32v(IFLA_GTP_PDP_HASHSIZE, if (attrs.gtp_pdp_hashsize != 0) attrs.gtp_pdp_hashsize else gtp_default_pdp_hashsize);
+    if (attrs.gtp_pdp_hashsize != 0) {
+        w.u32v(IFLA_GTP_PDP_HASHSIZE, attrs.gtp_pdp_hashsize);
+    } else if (purpose == .create) {
+        w.u32v(IFLA_GTP_PDP_HASHSIZE, gtp_default_pdp_hashsize);
+    }
     if (attrs.gtp_role != GTP_ROLE_GGSN) w.u32v(IFLA_GTP_ROLE, attrs.gtp_role);
 }
 
@@ -1210,17 +1319,20 @@ fn buildGreData(buf: []u8, attrs: *const types.LinkAttrs) u32 {
     return off;
 }
 
-fn buildNetkitData(buf: []u8, attrs: *const types.LinkAttrs) LinkAddError!u32 {
+fn buildNetkitData(buf: []u8, attrs: *const types.LinkAttrs, purpose: Purpose) LinkAddError!u32 {
+    var off: u32 = 0;
+    off = appendAttr(buf, off, nl.IFLA_NETKIT_POLICY, &nl.uint32Attr(@backingInt(attrs.netkit_policy)));
+    off = appendAttr(buf, off, nl.IFLA_NETKIT_PEER_POLICY, &nl.uint32Attr(@backingInt(attrs.netkit_peer_policy)));
+    // The kernel refuses a change that carries any of the rest.
+    if (purpose == .modify and attrs.peer == null) return off;
+
     const peer: types.PeerAttrs = attrs.peer orelse .{};
     if (attrs.netkit_mode != .l2 and (attrs.hardware_addr != null or peer.hardware_addr != null)) {
         // netkit only allows setting an Ethernet address in L2 mode.
         return error.InvalidArgument;
     }
 
-    var off: u32 = 0;
     off = appendAttr(buf, off, nl.IFLA_NETKIT_MODE, &nl.uint32Attr(@backingInt(attrs.netkit_mode)));
-    off = appendAttr(buf, off, nl.IFLA_NETKIT_POLICY, &nl.uint32Attr(@backingInt(attrs.netkit_policy)));
-    off = appendAttr(buf, off, nl.IFLA_NETKIT_PEER_POLICY, &nl.uint32Attr(@backingInt(attrs.netkit_peer_policy)));
     off = appendAttr(buf, off, nl.IFLA_NETKIT_SCRUB, &nl.uint32Attr(@backingInt(attrs.netkit_scrub)));
     off = appendAttr(buf, off, nl.IFLA_NETKIT_PEER_SCRUB, &nl.uint32Attr(@backingInt(attrs.netkit_peer_scrub)));
 
@@ -1301,8 +1413,8 @@ pub fn tuntapIfFlags(attrs: *const types.LinkAttrs) u16 {
 // On success `attrs` holds the name the kernel gave the device, which differs
 // from the requested one for an empty name or a template such as "tap%d".
 pub fn linkAddTuntap(attrs: *types.LinkAttrs, fds_out: ?[]linux.fd_t) LinkAddError!void {
+    if (attrs.name_truncated or attrs.name_len >= nl.IFNAMSIZ) return error.NameTooLong;
     const name = attrs.getName();
-    if (name.len >= nl.IFNAMSIZ) return error.NameTooLong;
 
     const queues: usize = @max(attrs.tuntap_queues, 1);
     if (fds_out) |out| {
@@ -1348,6 +1460,7 @@ pub fn linkAddTuntap(attrs: *types.LinkAttrs, fds_out: ?[]linux.fd_t) LinkAddErr
             // Later queues must attach to the device the kernel actually
             // created, which is also the name reported back to the caller.
             req.name = iter_req.name;
+            req.flags &= ~nl.IFF_TUN_EXCL;
         }
     }
 
@@ -1375,7 +1488,7 @@ pub fn linkDel(sock: *nl.NetlinkSocket, index: i32) LinkAddError!void {
     };
     req.addData(std.mem.asBytes(&msg));
 
-    return execute(sock, &req);
+    return req.executeDiscard(sock);
 }
 
 // linkList retrieves all link devices.
@@ -1408,7 +1521,8 @@ pub fn linkList(sock: *nl.NetlinkSocket, allocator: std.mem.Allocator) ![]types.
 
 // Fill `req` with an RTM_GETLINK request for one link, selected by a
 // non-zero index or else by name. A name too long for an interface name is
-// looked up as an alternative name. A non-zero `ext_mask` (RTEXT_FILTER_*)
+// looked up as an alternative name; one too long even for that marks the
+// request as overflowed, so it is refused when executed. A non-zero `ext_mask` (RTEXT_FILTER_*)
 // asks for optional parts of the answer.
 pub fn buildLinkGetRequest(req: *nl.NetlinkRequest, index: i32, name: []const u8, ext_mask: u32) void {
     var msg = nl.IfInfoMsg{
@@ -1421,10 +1535,13 @@ pub fn buildLinkGetRequest(req: *nl.NetlinkRequest, index: i32, name: []const u8
     if (ext_mask != 0) w.u32v(nl.IFLA_EXT_MASK, ext_mask);
     if (index == 0 and name.len > 0) {
         var buf: [types.alt_name_size]u8 = @splat(0);
-        const len = @min(name.len, buf.len - 1);
-        @memcpy(buf[0..len], name[0..len]);
+        if (name.len >= buf.len) {
+            req.overflowed = true;
+            return;
+        }
+        @memcpy(buf[0..name.len], name);
         const attr_type = if (name.len >= nl.IFNAMSIZ) nl.IFLA_ALT_IFNAME else nl.IFLA_IFNAME;
-        w.put(attr_type, buf[0 .. len + 1]);
+        w.put(attr_type, buf[0 .. name.len + 1]);
     }
 }
 
@@ -1435,9 +1552,8 @@ fn getLink(sock: *nl.NetlinkSocket, index: i32, name: []const u8) LinkError!type
     var req = nl.NetlinkRequest.init(nl.RTM_GETLINK, 0);
     buildLinkGetRequest(&req, index, name, 0);
 
-    sock.last_errno = 0;
-    const msgs = req.executeAlloc(sock, std.heap.page_allocator) catch {
-        return if (sock.last_errno == ENODEV) error.LinkNotFound else error.NetlinkError;
+    const msgs = req.executeAlloc(sock, std.heap.page_allocator) catch |err| {
+        return if (err == error.NetlinkError and sock.last_errno == ENODEV) error.LinkNotFound else err;
     };
     defer {
         for (msgs) |item| std.heap.page_allocator.free(item);
@@ -2333,11 +2449,12 @@ fn parseTuntapData(data: []const u8, attrs: *types.LinkAttrs) void {
 // carries its mode and flags, as linkByName reports them. The descriptors
 // belong to the caller; closing one detaches its queue.
 pub fn linkTuntapAddQueues(attrs: *const types.LinkAttrs, fds_out: []linux.fd_t) LinkAddError!void {
+    if (attrs.name_truncated or attrs.name_len >= nl.IFNAMSIZ) return error.NameTooLong;
     const name = attrs.getName();
     if (name.len == 0 or fds_out.len == 0) return error.InvalidArgument;
-    if (name.len >= nl.IFNAMSIZ) return error.NameTooLong;
 
-    const flags = tuntapIfFlags(attrs);
+    // The device exists, so exclusive creation cannot succeed.
+    const flags = tuntapIfFlags(attrs) & ~nl.IFF_TUN_EXCL;
     if (flags & nl.IFF_MULTI_QUEUE == 0) return error.InvalidArgument;
 
     var req: TunIfReq = .{ .flags = flags };
@@ -2449,6 +2566,10 @@ pub fn linkSetMTU(sock: *nl.NetlinkSocket, index: i32, mtu: u32) LinkAddError!vo
 // linkSetName renames a link.
 // Equivalent to: `ip link set $link name $name`
 pub fn linkSetName(sock: *nl.NetlinkSocket, index: i32, name: []const u8) LinkAddError!void {
+    // The kernel acknowledges an empty name without renaming the link.
+    if (name.len == 0) return error.InvalidArgument;
+    if (name.len >= nl.IFNAMSIZ) return error.NameTooLong;
+
     var req = nl.NetlinkRequest.init(nl.RTM_SETLINK, nl.NLM_F_ACK);
 
     var msg = nl.IfInfoMsg{
@@ -2457,12 +2578,10 @@ pub fn linkSetName(sock: *nl.NetlinkSocket, index: i32, name: []const u8) LinkAd
     };
     req.addData(std.mem.asBytes(&msg));
 
-    var name_buf: [17]u8 = @splat(0);
-    const len = @min(name.len, 15);
-    @memcpy(name_buf[0..len], name[0..len]);
-    name_buf[len] = 0;
+    var name_buf: [nl.IFNAMSIZ]u8 = @splat(0);
+    @memcpy(name_buf[0..name.len], name);
 
-    var name_attr = nl.RtAttr.init(std.heap.page_allocator, nl.IFLA_IFNAME, name_buf[0 .. len + 1]);
+    var name_attr = nl.RtAttr.init(std.heap.page_allocator, nl.IFLA_IFNAME, name_buf[0 .. name.len + 1]);
     defer name_attr.deinit();
     req.addRtAttr(&name_attr);
 

@@ -1,5 +1,6 @@
 const std = @import("std");
 const linux = std.os.linux;
+const little_endian = @import("builtin").target.cpu.arch.endian() == .little;
 
 // Loading of small BPF programs through bpf(2), enough to obtain a program
 // file descriptor to attach as XDP program (`link.linkSetXdpFd`) or as tc
@@ -84,15 +85,16 @@ pub const BPF_OBJ_NAME_LEN = 16;
 // struct bpf_insn
 pub const Insn = extern struct {
     code: u8 = 0,
-    // Destination register in the low four bits, source register in the
-    // high four.
+    // The bit fields dst_reg and src_reg, four bits each. The destination
+    // register is in the low bits on little-endian machines and in the high
+    // bits on big-endian ones.
     regs: u8 = 0,
     off: i16 = 0,
     imm: i32 = 0,
 
     // r<dst> = imm
     pub fn movImm(dst: u4, imm: i32) Insn {
-        return .{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .regs = dst, .imm = imm };
+        return .{ .code = BPF_ALU64 | BPF_MOV | BPF_K, .regs = if (little_endian) dst else @as(u8, dst) << 4, .imm = imm };
     }
 
     // return r0

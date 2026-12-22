@@ -80,10 +80,11 @@ fn execute(sock: *nl.NetlinkSocket, req: *nl.NetlinkRequest) NexthopError!void {
     try req.executeDiscard(sock);
 }
 
-// A group spans address families; otherwise the family follows the gateway
-// and defaults to IPv4.
+// A group spans address families; otherwise the family is the explicit one,
+// or that of the gateway, or IPv4.
 fn nexthopFamily(nh: *const types.Nexthop) u8 {
     if (nh.group_len > 0) return nl.FAMILY_ALL;
+    if (nh.family != 0) return nh.family;
     if (nh.gateway) |gw| return nl.getIPFamily(gw);
     return nl.FAMILY_V4;
 }
@@ -115,10 +116,12 @@ pub fn buildNewNexthopRequest(req: *nl.NetlinkRequest, nh: *const types.Nexthop)
     if (nh.group_len > 0) {
         var entries: [types.max_nexthop_group]nl.NexthopGrp = undefined;
         for (nh.getGroup(), 0..) |member, i| {
+            // The kernel stores the weight minus one.
+            const stored = @max(member.weight, 1) - 1;
             entries[i] = .{
                 .id = member.id,
-                // The kernel stores the weight minus one.
-                .weight = @intCast(std.math.clamp(member.weight, 1, 256) - 1),
+                .weight = @truncate(stored),
+                .weight_high = @intCast(stored >> 8),
             };
         }
         addAttr(req, nl.NHA_GROUP, std.mem.sliceAsBytes(entries[0..nh.group_len]));
@@ -164,7 +167,7 @@ pub fn parseNexthopMsg(data: []const u8) ?types.Nexthop {
     if (data.len < @sizeOf(nl.NhMsg)) return null;
     const msg = nl.bytesAsValue(nl.NhMsg, data);
 
-    var nh = types.Nexthop{ .protocol = @fromBackingInt(msg.protocol) };
+    var nh = types.Nexthop{ .family = msg.family, .protocol = @fromBackingInt(msg.protocol) };
 
     var iter = nl.parseAttrs(data[@sizeOf(nl.NhMsg)..]);
     while (iter.next()) |attr| {
@@ -185,7 +188,8 @@ pub fn parseNexthopMsg(data: []const u8) ?types.Nexthop {
                 var rest = attr.data;
                 while (rest.len >= @sizeOf(nl.NexthopGrp) and nh.group_len < types.max_nexthop_group) {
                     const entry = nl.bytesAsValue(nl.NexthopGrp, rest);
-                    nh.group[nh.group_len] = .{ .id = entry.id, .weight = @as(u16, entry.weight) + 1 };
+                    const weight = @as(u16, entry.weight_high) << 8 | entry.weight;
+                    nh.group[nh.group_len] = .{ .id = entry.id, .weight = weight +| 1 };
                     nh.group_len += 1;
                     rest = rest[@sizeOf(nl.NexthopGrp)..];
                 }

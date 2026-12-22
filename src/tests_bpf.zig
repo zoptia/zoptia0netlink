@@ -69,7 +69,9 @@ test "simple program: exact bytes" {
 test "instruction encoding" {
     const mov = bpf.Insn.movImm(3, 7);
     try testing.expectEqual(@as(u8, 0xb7), mov.code);
-    try testing.expectEqual(@as(u8, 3), mov.regs);
+    // The destination is the first bit field, which big-endian machines keep
+    // in the high bits.
+    try testing.expectEqual(@as(u8, if (little_endian) 0x03 else 0x30), mov.regs);
     try testing.expectEqual(@as(i16, 0), mov.off);
     try testing.expectEqual(@as(i32, 7), mov.imm);
     try testing.expectEqual(bpf.Insn{ .code = 0x95 }, bpf.Insn.exit());

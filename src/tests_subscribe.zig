@@ -308,3 +308,52 @@ test "integration: a flooded subscription reports an overrun and recovers" {
     const after = (try sub.nextTimeout(2000)) orelse return error.EventNotSeen;
     try testing.expect(after == .link);
 }
+
+test "link messages of one address family are not link updates" {
+    // Sent when a port leaves its bridge; the link itself stays.
+    const info = nl.IfInfoMsg{ .family = linux.AF.BRIDGE, .index = 7, .change = 0 };
+    for ([_]u16{ nl.RTM_NEWLINK, nl.RTM_DELLINK }) |t| {
+        const event = subscribe.parseEvent(t, std.mem.asBytes(&info)).?;
+        try testing.expectEqual(t, event.other.type_);
+        try testing.expectEqual(@as(usize, @sizeOf(nl.IfInfoMsg)), event.other.data.len);
+    }
+}
+
+test "integration: a port leaving its bridge is not reported as a deleted link" {
+    if (!isRoot()) return error.SkipZigTest;
+    var rt = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
+    defer rt.close();
+
+    var attrs = types.LinkAttrs{};
+    attrs.setName("zt_sub_br");
+    attrs.link_type = .bridge;
+    link.linkAdd(&rt, &attrs) catch return error.SkipZigTest;
+    const bridge = (try link.linkByName(&rt, "zt_sub_br")).index;
+    defer link.linkDel(&rt, bridge) catch {};
+    attrs = .{};
+    attrs.setName("zt_sub_port");
+    attrs.link_type = .dummy;
+    try link.linkAdd(&rt, &attrs);
+    const port = (try link.linkByName(&rt, "zt_sub_port")).index;
+    defer link.linkDel(&rt, port) catch {};
+    try link.linkSetMaster(&rt, port, bridge);
+
+    var sub = try subscribe.Subscription.open(.{ .link = true });
+    defer sub.close();
+    try link.linkSetNoMaster(&rt, port);
+
+    var saw_port_message = false;
+    var saw_link = false;
+    while (try sub.nextTimeout(200)) |event| switch (event) {
+        .link => |l| {
+            try testing.expect(!l.deleted);
+            if (l.attrs.index == port) saw_link = true;
+        },
+        .other => |o| {
+            if (o.type_ == nl.RTM_DELLINK) saw_port_message = true;
+        },
+        else => {},
+    };
+    try testing.expect(saw_link);
+    try testing.expect(saw_port_message);
+}

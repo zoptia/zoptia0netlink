@@ -89,6 +89,7 @@ fn expectAbsent(data: []const u8, attr_type: u16) !void {
 
 // Compare every LinkAttrs field whose name starts with `prefix`.
 fn expectFieldsEqual(comptime prefix: []const u8, want: *const LinkAttrs, got: *const LinkAttrs) !void {
+    @setEvalBranchQuota(10_000);
     inline for (@typeInfo(LinkAttrs).@"struct".field_names) |name| {
         if (comptime std.mem.startsWith(u8, name, prefix)) {
             testing.expectEqual(@field(want, name), @field(got, name)) catch |err| {
@@ -3141,4 +3142,249 @@ test "integration: loopback statistics and the link list" {
     defer testing.allocator.free(all);
     try testing.expect(all.len >= 1);
     try testing.expectEqualStrings("lo", all[0].getName());
+}
+
+// =============================================================================
+// Refused requests and multi-step operations
+// =============================================================================
+
+fn tryBuildAdd(attrs: *const LinkAttrs) !void {
+    _ = try buildAdd(attrs);
+}
+
+test "a name cut by setName is refused instead of being sent" {
+    var attrs = named("zt_sixteen_bytes", .veth);
+    try testing.expectError(error.NameTooLong, tryBuildAdd(&attrs));
+    attrs.setName("zt_short");
+    _ = try buildAdd(&attrs);
+
+    attrs.peer = .{};
+    attrs.peer.?.setName("zt_sixteen_bytes");
+    try testing.expectError(error.NameTooLong, tryBuildAdd(&attrs));
+    attrs.link_type = .netkit;
+    try testing.expectError(error.NameTooLong, tryBuildAdd(&attrs));
+    attrs.peer.?.setName("zt_peer");
+    _ = try buildAdd(&attrs);
+
+    // A length that leaves no room for the terminator.
+    attrs.name_len = 16;
+    try testing.expectError(error.NameTooLong, tryBuildAdd(&attrs));
+
+    attrs = named("zt_sixteen_bytes", .tuntap);
+    try testing.expectError(error.NameTooLong, link.linkAddTuntap(&attrs, null));
+    var fds: [1]linux.fd_t = undefined;
+    attrs.tuntap_flags = nl.IFF_MULTI_QUEUE;
+    try testing.expectError(error.NameTooLong, link.linkTuntapAddQueues(&attrs, &fds));
+}
+
+test "linkSetName refuses a name the kernel cannot hold" {
+    var sock = try openRoute();
+    defer sock.close();
+    try testing.expectError(error.NameTooLong, link.linkSetName(&sock, 2147480000, "zt_sixteen_bytes"));
+    // The kernel would acknowledge an empty name without renaming anything.
+    try testing.expectError(error.InvalidArgument, link.linkSetName(&sock, 2147480000, ""));
+    // The longest name goes to the kernel, which knows no such link.
+    try testing.expectError(error.NetlinkError, link.linkSetName(&sock, 2147480000, "zt_fifteen_byte"));
+}
+
+test "a lookup name beyond the kernel's limit is not cut" {
+    const long: [types.alt_name_size]u8 = @splat('n');
+    var req = nl.NetlinkRequest.init(nl.RTM_GETLINK, 0);
+    link.buildLinkGetRequest(&req, 0, &long, 0);
+    try testing.expect(req.overflowed);
+
+    req = nl.NetlinkRequest.init(nl.RTM_GETLINK, 0);
+    link.buildLinkGetRequest(&req, 0, long[1..], 0);
+    try testing.expect(!req.overflowed);
+    try expectBytes(topAttrs(&req), nl.IFLA_ALT_IFNAME, long[1..] ++ "\x00");
+}
+
+test "transport failures are not reported as a rejection by the kernel" {
+    var sock = try openRoute();
+    sock.close();
+    try testing.expectError(error.SendFailed, link.linkDel(&sock, 2147480000));
+    try testing.expectError(error.SendFailed, link.linkByIndex(&sock, 2147480000));
+}
+
+test "linkModify needs an index or a name" {
+    var sock = try openRoute();
+    defer sock.close();
+    // The kernel would apply this to every member of group 9.
+    var attrs = LinkAttrs{ .link_type = .device };
+    attrs.group = 9;
+    try testing.expectError(error.InvalidArgument, link.linkModify(&sock, &attrs));
+}
+
+test "integration: linkAdd refuses follow-up settings it could not apply" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try openRoute();
+    defer sock.close();
+
+    // The kernel picks the name, so the link could not be found again.
+    var attrs = named("zt_al%d", .dummy);
+    try attrs.setAlias("zt alias");
+    try testing.expectError(error.InvalidArgument, link.linkAdd(&sock, &attrs));
+    try testing.expectError(error.LinkNotFound, link.linkByName(&sock, "zt_al0"));
+
+    // An index finds it as well as a name does.
+    attrs.index = 4300;
+    try link.linkAdd(&sock, &attrs);
+    const got = try link.linkByIndex(&sock, 4300);
+    defer link.linkDel(&sock, 4300) catch {};
+    try testing.expectEqualStrings("zt_al0", got.getName());
+    try testing.expectEqualStrings("zt alias", got.getAlias());
+
+    // A link created in another namespace shares its name with this one.
+    var elsewhere = named("zt_al0", .dummy);
+    elsewhere.namespace = .{ .pid = @intCast(linux.getpid()) };
+    try elsewhere.setAlias("another");
+    try testing.expectError(error.InvalidArgument, link.linkAdd(&sock, &elsewhere));
+    try testing.expectEqualStrings("zt alias", (try link.linkByIndex(&sock, 4300)).getAlias());
+}
+
+test "integration: an XDP program given to linkAdd is attached" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try openRoute();
+    defer sock.close();
+
+    const XDP_PASS = 2;
+    const fd = @import("bpf.zig").loadSimpleBpf(.xdp, XDP_PASS) catch return error.SkipZigTest;
+    defer _ = linux.close(fd);
+
+    var attrs = named("zt_xdp0", .dummy);
+    attrs.xdp = .{ .fd = fd, .flags = nl.XDP_FLAGS_SKB_MODE };
+    defer delByName(&sock, "zt_xdp0");
+    const got = try addAndGet(&sock, &attrs);
+    try testing.expect(got.xdp.?.attached);
+    try testing.expect(got.xdp.?.prog_id != 0);
+
+    // A program that cannot be attached leaves no device behind.
+    var bad = named("zt_xdp1", .dummy);
+    bad.xdp = .{ .fd = sock.fd };
+    try testing.expectError(error.NetlinkError, link.linkAdd(&sock, &bad));
+    try testing.expect(sock.last_errno != 0);
+    try testing.expectError(error.LinkNotFound, link.linkByName(&sock, "zt_xdp1"));
+}
+
+test "integration: a netkit peer comes up" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try openRoute();
+    defer sock.close();
+
+    var attrs = named("zt_nku0", .netkit);
+    attrs.peer = .{ .up = true };
+    attrs.peer.?.setName("zt_nku1");
+    defer delByName(&sock, "zt_nku0");
+    _ = try addAndGet(&sock, &attrs);
+    try testing.expect((try link.linkByName(&sock, "zt_nku1")).isUp());
+}
+
+test "integration: linkModify on kinds whose options are fixed at creation" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try openRoute();
+    defer sock.close();
+
+    var veth = named("zt_mv0", .veth);
+    veth.peer = .{};
+    veth.peer.?.setName("zt_mv1");
+    var vrf = named("zt_mvrf", .vrf);
+    vrf.vrf_table = 77;
+    var netkit = named("zt_mnk0", .netkit);
+    netkit.netkit_mode = .l2;
+    netkit.netkit_headroom = 32;
+    netkit.peer = .{};
+    netkit.peer.?.setName("zt_mnk1");
+
+    var bareudp = named("zt_mbu", .bareudp);
+    bareudp.bareudp_port = 6635;
+    bareudp.bareudp_ethertype = 0x8847;
+
+    for ([_]*LinkAttrs{ &veth, &vrf, &netkit, &bareudp }) |attrs| {
+        defer delByName(&sock, attrs.getName());
+        _ = try addAndGet(&sock, attrs);
+        var change = named(attrs.getName(), attrs.link_type);
+        change.mtu = 1300;
+        change.netkit_policy = .blackhole;
+        link.linkModify(&sock, &change) catch |err| {
+            std.debug.print("changing {s}: errno {d}: {s}\n", .{ attrs.getName(), sock.last_errno, sock.lastExtAck() });
+            return err;
+        };
+        const got = try link.linkByName(&sock, attrs.getName());
+        try testing.expectEqual(@as(u32, 1300), got.mtu);
+        if (attrs.link_type == .netkit) {
+            try testing.expectEqual(types.NetkitPolicy.blackhole, got.netkit_policy);
+            try testing.expectEqual(types.NetkitMode.l2, got.netkit_mode);
+        }
+    }
+}
+
+test "integration: linkAdd applies generic attributes to a tap" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try openRoute();
+    defer sock.close();
+
+    const br = named("zt_tapbr", .bridge);
+    try addOrSkip(&sock, &br);
+    defer delByName(&sock, "zt_tapbr");
+    const master = (try link.linkByName(&sock, "zt_tapbr")).index;
+
+    var attrs = named("zt_tapg", .tuntap);
+    attrs.tuntap_mode = .tap;
+    attrs.flags = nl.IFF_UP;
+    attrs.mtu = 1400;
+    attrs.tx_qlen = 77;
+    attrs.group = 5;
+    attrs.master_index = master;
+    attrs.hardware_addr = .{ 2, 0, 0, 0x7a, 0x74, 9 };
+    try attrs.setAlias("zt tap");
+    defer delByName(&sock, "zt_tapg");
+    try link.linkAdd(&sock, &attrs);
+    const got = try link.linkByName(&sock, "zt_tapg");
+    try testing.expect(got.isUp());
+    try testing.expectEqual(@as(u32, 1400), got.mtu);
+    try testing.expectEqual(@as(i32, 77), got.tx_qlen);
+    try testing.expectEqual(@as(u32, 5), got.group);
+    try testing.expectEqual(master, got.master_index);
+    try testing.expectEqual(attrs.hardware_addr, got.hardware_addr);
+    try testing.expectEqualStrings("zt tap", got.getAlias());
+
+    // A setting the kernel refuses leaves no device behind.
+    var bad = named("zt_tapbad", .tuntap);
+    bad.tuntap_mode = .tap;
+    bad.mtu = 1;
+    try testing.expectError(error.NetlinkError, link.linkAdd(&sock, &bad));
+    try testing.expect(sock.last_errno != 0);
+    try testing.expectError(error.LinkNotFound, link.linkByName(&sock, "zt_tapbad"));
+
+    // Without IFF_TUN_EXCL an existing device is attached to; it survives.
+    bad = named("zt_tapg", .tuntap);
+    bad.tuntap_mode = .tap;
+    bad.tuntap_flags = nl.IFF_ONE_QUEUE;
+    bad.mtu = 1;
+    try testing.expectError(error.NetlinkError, link.linkAdd(&sock, &bad));
+    try testing.expectEqual(got.index, (try link.linkByName(&sock, "zt_tapg")).index);
+}
+
+test "integration: an exclusive multi-queue tap gets all its queues" {
+    if (linux.getuid() != 0) return error.SkipZigTest;
+    var sock = try openRoute();
+    defer sock.close();
+
+    var attrs = named("zt_tapx", .tuntap);
+    attrs.tuntap_mode = .tap;
+    attrs.tuntap_flags = nl.IFF_MULTI_QUEUE | nl.IFF_NO_PI | nl.IFF_TUN_EXCL;
+    attrs.tuntap_queues = 2;
+    attrs.tuntap_non_persist = true;
+    var fds: [2]linux.fd_t = undefined;
+    try link.linkAddTuntap(&attrs, &fds);
+    defer for (fds) |fd| {
+        _ = linux.close(fd);
+    };
+    var other: [2]linux.fd_t = undefined;
+    try testing.expectError(error.TunIoctlFailed, link.linkAddTuntap(&attrs, &other));
+
+    var more: [1]linux.fd_t = undefined;
+    try link.linkTuntapAddQueues(&attrs, &more);
+    defer _ = linux.close(more[0]);
+    try testing.expectEqual(@as(u16, 3), (try link.linkByName(&sock, "zt_tapx")).tuntap_queues);
 }

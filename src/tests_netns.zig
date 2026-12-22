@@ -865,3 +865,30 @@ test "integration: notifications from all namespaces carry the namespace id" {
     var small: [16]u8 = undefined;
     try testing.expectError(error.MessageTruncated, sockopt.receiveEventsNsid(&listener, &small));
 }
+
+test "integration: unshare without room for the new handle leaves the thread where it was" {
+    if (!isRoot()) return error.SkipZigTest;
+    const original = try netns.openCurrent();
+    defer netns.close(original);
+
+    // Allow exactly one more file descriptor than are open now.
+    const next_fd = try netns.openCurrent();
+    netns.close(next_fd);
+    var limit: linux.rlimit = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &limit)));
+    var tight = limit;
+    tight.cur = @intCast(next_fd + 1);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &tight)));
+    const result = netns.unshare();
+    const restored = linux.errno(linux.setrlimit(.NOFILE, &limit));
+    defer netns.enter(original) catch @panic("could not return to the original network namespace");
+    try testing.expectEqual(linux.E.SUCCESS, restored);
+
+    if (result) |fd| netns.close(fd) else |_| {}
+    try testing.expectError(error.TooManyOpenFiles, result);
+    try testing.expect(try netns.isCurrent(original));
+    // Nothing leaked either.
+    const again = try netns.openCurrent();
+    defer netns.close(again);
+    try testing.expectEqual(next_fd, again);
+}

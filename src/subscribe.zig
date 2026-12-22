@@ -57,7 +57,7 @@ pub const Groups = struct {
 };
 
 pub const LinkUpdate = struct {
-    // True for RTM_DELLINK: the link is gone.
+    // True for RTM_DELLINK: the link is gone from the namespace.
     deleted: bool,
     // The ifi_change mask: which `flags` bits changed. The kernel sets all
     // bits for a new link and 0 when only attributes changed.
@@ -85,8 +85,12 @@ pub const Event = union(enum) {
     addr: AddrUpdate,
     route: RouteUpdate,
     neigh: NeighUpdate,
-    // A message type this module does not decode. `data` points into the
-    // subscription's buffer and is valid until the next call to `next`.
+    // A message this module does not decode: one of another type, or a link
+    // message of one address family, such as the bridge port state sent with
+    // family AF_BRIDGE. The latter describe only part of a link, and their
+    // RTM_DELLINK means that a port left its bridge, not that the link is
+    // gone. `data` points into the subscription's buffer and is valid until
+    // the next call to `next`.
     other: struct { type_: u16, data: []const u8 },
 };
 
@@ -97,6 +101,7 @@ pub fn parseEvent(msg_type: u16, data: []const u8) ?Event {
         nl.RTM_NEWLINK, nl.RTM_DELLINK => {
             if (data.len < @sizeOf(nl.IfInfoMsg)) return null;
             const info = nl.bytesAsValue(nl.IfInfoMsg, data);
+            if (info.family != nl.FAMILY_ALL) return .{ .other = .{ .type_ = msg_type, .data = data } };
             return .{ .link = .{
                 .deleted = msg_type == nl.RTM_DELLINK,
                 .change = info.change,

@@ -43,6 +43,8 @@ pub const AddrError = error{
     OutOfMemory,
     SocketError,
     DumpInterrupted,
+    // The address label is longer than 15 bytes.
+    LabelTooLong,
     // The request does not fit the request buffer and was not sent.
     RequestTooLarge,
     Unexpected,
@@ -53,27 +55,26 @@ pub const AddrError = error{
 // Equivalent to: `ip addr add $addr dev $link`
 pub fn addrAdd(sock: *nl.NetlinkSocket, link_index: i32, addr: *const types.Addr) AddrError!void {
     var req = nl.NetlinkRequest.init(nl.RTM_NEWADDR, nl.NLM_F_CREATE | nl.NLM_F_EXCL | nl.NLM_F_ACK);
-    buildAddrRequest(&req, link_index, addr);
-    return execute(sock, &req);
+    return executeFor(sock, &req, link_index, addr);
 }
 
 // addrReplace replaces (or adds if not present) an IP address on a link.
 // Equivalent to: `ip addr replace $addr dev $link`
 pub fn addrReplace(sock: *nl.NetlinkSocket, link_index: i32, addr: *const types.Addr) AddrError!void {
     var req = nl.NetlinkRequest.init(nl.RTM_NEWADDR, nl.NLM_F_CREATE | nl.NLM_F_REPLACE | nl.NLM_F_ACK);
-    buildAddrRequest(&req, link_index, addr);
-    return execute(sock, &req);
+    return executeFor(sock, &req, link_index, addr);
 }
 
 // addrDel deletes an IP address from a link device.
 // Equivalent to: `ip addr del $addr dev $link`
 pub fn addrDel(sock: *nl.NetlinkSocket, link_index: i32, addr: *const types.Addr) AddrError!void {
     var req = nl.NetlinkRequest.init(nl.RTM_DELADDR, nl.NLM_F_ACK);
-    buildAddrRequest(&req, link_index, addr);
-    return execute(sock, &req);
+    return executeFor(sock, &req, link_index, addr);
 }
 
-fn execute(sock: *nl.NetlinkSocket, req: *nl.NetlinkRequest) AddrError!void {
+fn executeFor(sock: *nl.NetlinkSocket, req: *nl.NetlinkRequest, link_index: i32, addr: *const types.Addr) AddrError!void {
+    if (addr.label_truncated) return error.LabelTooLong;
+    buildAddrRequest(req, link_index, addr);
     try req.executeDiscard(sock);
 }
 

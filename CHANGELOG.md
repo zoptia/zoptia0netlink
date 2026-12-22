@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `NetlinkRequest.executeDiscard`; `Route.src_net` (IPv6 source-specific routes), `Rule.l3mdev`, `Nexthop.family`, `conntrack.parseExpectMsg`, `filter.buildFilterDelRequest`
+- `parseIP` accepts IPv6 addresses with an embedded IPv4 part
+- `zig build examples`; `tests_fuzz.zig`, which feeds random messages to every public parser
 - Links: creation and decoding of vxlan, bond and bond slaves, bridge options, veth peers, vlan QoS maps, macvlan/macvtap, ipvlan/ipvtap, geneve, ipip/sit/ip6tnl, vti/vti6, erspan, vrf, gtp, xfrm, ipoib, bareudp, hsr and arbitrary kinds; generic attributes (alias, group, queue length, GSO/GRO limits, queue counts, altnames, statistics); `linkModify`, `linkByAlias`, `linkVfList`, `linkTuntapAddQueues`
 - `link_set.zig`: the remaining operations on existing links (alias, altnames, group, txqlen, GSO/GRO limits, namespace moves, IPv6 address generation mode, VF settings, bridge port flags and `linkGetProtinfo`, bridge/macvlan/VXLAN setters, bond slaves)
 - Routes: `routeGet`, `routeGetWithOptions`, `routeAppend`, `routeChange`, `routeAddEcmp`, `routeListFilteredMask`, `routeListFilteredIter`; metrics with locks, realm, tos, input interface, preference, cache info; MPLS destinations; MPLS, SEG6, SEG6LOCAL, BPF and IP encapsulation on routes and multipath nexthops
@@ -27,6 +30,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Operations return the transport's own error (`SendFailed`, `RecvFailed`, `RequestTooLarge`, ...) instead of `NetlinkError` when the request did not reach the kernel or was not answered
+- Data that does not fit is refused instead of being cut: link names (`NameTooLong`), address labels (`LabelTooLong`), and filters whose actions or u32 keys could not all be decoded (`ActionList.incomplete`, `U32Sel.incomplete`)
+- `linkAdd` applies the generic attributes of TUN/TAP devices, attaches an XDP program, brings up a netkit peer, and deletes the link again when a later step fails; `linkModify` leaves out attributes that are fixed at creation and needs an index or a name
+- `BridgeVlanChange.tun_id` is optional, because 0 is a valid tunnel id
+- `Scope` accepts user-defined values, so a `switch` on it needs an `else` or `_` prong
+- `socketDestroy` closes only the socket with exactly the given endpoints and fails with `NotFound` or `MultipleMatches` otherwise
+- Flower matches the kernel would ignore are completed or refused with `InvalidFilter`, as is a police next to actions
+- `Netem.limit` defaults to 1000 (0 drops every packet); bucket sizes are converted without rounding to microseconds
+- Nexthop weights above 256 are sent instead of clamped
+- A source prefix of an IPv6 route is reported in `src_net`, not `src`; an expired route has `expires = 0`
+- Link notifications of a single address family, such as a port leaving its bridge, arrive as `Event.other`
+- `fouAdd` and `fouDel` refuse a peer port without a peer address, which the kernel ignores
 - `Route.eql` compares the fields upstream's `Equal` compares (it compared six before); `Route` grew to about 7 KiB
 - `buildRouteRequest` can return `InvalidEncap`; `LinkAddError` and `RouteError` gained `RequestTooLarge`
 - An encapsulation on a route is decoded only together with its `RTA_ENCAP_TYPE`
@@ -39,6 +54,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `socketDestroy` closed the listener on the local port when the connection did not exist
+- `ethtoolStats` could overrun its buffer on older kernels when the number of statistics changed
+- `linkSetName` cut long names and panicked on names of 15 bytes
+- A route with a user-defined scope and an IPv6 group of more than four digits in `parseIP` caused a panic
+- A tunnel mapping with id 0 changed or deleted the VLAN itself
+- `ruleDel` dropped the suppress settings of a rule without a table and could delete another rule
+- Listed objects that could not be sent back: routes through a nexthop object or over a link that is down, source-specific IPv6 routes, l3mdev rules, IPv6 nexthops without a gateway, u32 mirrors, TBF with a peak rate, outgoing ESN states
+- `filterDel` failed for filters with bpf actions; `filterList` left out fw filters without class and actions
+- Entries of the conntrack expect table were decoded with the wrong attribute numbers
+- ipset entry counters were not sent; v4-mapped xfrm selectors were rejected; `xfrmStateAllocSpi` dropped the direction and CPU
+- Filtering neighbors by master found nothing; nexthop weights above 256 were misread
+- Netem jitter without a delay was sent in the wrong unit
+- 32-bit targets: socket timeouts and, on x86, xfrm structure sizes; big-endian: the destination register in `bpf` programs
+- Interrupted system calls are retried, a truncated datagram is reported, sequence numbers wrap around, and `lastExtAck` no longer returns the text of an earlier request
+- `netns.unshare` left the thread in the new namespace when it failed
+- `zig build test` as root could reuse the cached result of an unprivileged run
 - A dump that the kernel ends with an error code in `NLMSG_DONE` returned an empty result; it now fails with `NetlinkError`
 - An interrupted dump freed its partial results twice
 - A link alias given at creation was silently ignored by the kernel; `linkAdd` now applies it with a follow-up request
