@@ -965,6 +965,96 @@ test "ioctl errno translation" {
     try testing.expectEqual(ethtool.EthtoolError.IoctlFailed, ethtool.ioctlError(.FAULT));
 }
 
+// Stands in for a device whose number of statistics changes. ETHTOOL_GSTATS is
+// played by a real system call, so that writes beyond the buffer behave like
+// the kernel's.
+const FakeStats = struct {
+    // What each successive call reports; the last one repeats.
+    counts: []const u32,
+    actual: []const u32,
+    // Whether the kernel refuses to write for a count that is not current.
+    checks_count: bool,
+    count_calls: usize = 0,
+    ioctl_calls: usize = 0,
+    // Set when more was written than the caller asked room for.
+    overran: bool = false,
+
+    const max_actual = 2048;
+
+    pub fn count(self: *FakeStats) ethtool.EthtoolError!u32 {
+        defer self.count_calls += 1;
+        return self.counts[@min(self.count_calls, self.counts.len - 1)];
+    }
+
+    pub fn ioctl(self: *FakeStats, data: *anyopaque) ethtool.EthtoolError!linux.E {
+        const n = self.actual[@min(self.ioctl_calls, self.actual.len - 1)];
+        self.ioctl_calls += 1;
+
+        const given = nl.bytesAsValue(ethtool.EthtoolStatsHdr, @as([*]const u8, @ptrCast(data))[0..8]);
+        testing.expectEqual(ethtool.ETHTOOL_GSTATS, given.cmd) catch return error.Unexpected;
+        const written = if (self.checks_count and given.n_stats != n) 0 else n;
+
+        // The header, then the values 1, 2, 3...
+        var reply: [1 + max_actual]u64 = undefined;
+        const hdr = ethtool.EthtoolStatsHdr{ .n_stats = written };
+        @memcpy(std.mem.asBytes(&reply[0]), std.mem.asBytes(&hdr));
+        for (reply[1..], 1..) |*value, i| value.* = i;
+        const src = std.mem.sliceAsBytes(reply[0 .. 1 + written]);
+
+        var fds: [2]i32 = undefined;
+        if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return error.Unexpected;
+        defer for (fds) |fd| {
+            _ = linux.close(fd);
+        };
+        if (linux.write(fds[1], src.ptr, src.len) != src.len) return error.Unexpected;
+        const rc = linux.read(fds[0], @ptrCast(data), src.len);
+        // A read that hits the end of the buffer is cut short or fails.
+        if (linux.errno(rc) != .SUCCESS or rc != src.len) return .FAULT;
+        if (written > given.n_stats) self.overran = true;
+        return .SUCCESS;
+    }
+};
+
+test "statistics are read again when their number changes" {
+    const Case = struct {
+        counts: []const u32,
+        actual: []const u32,
+        checks_count: bool = false,
+        // The length of the result, or null if the count never settles.
+        want: ?usize,
+        ioctls: usize,
+    };
+    for ([_]Case{
+        .{ .counts = &.{3}, .actual = &.{3}, .want = 3, .ioctls = 1 },
+        .{ .counts = &.{0}, .actual = &.{5}, .want = 0, .ioctls = 0 },
+        // More than a page of statistics.
+        .{ .counts = &.{1500}, .actual = &.{1500}, .want = 1500, .ioctls = 1 },
+        // Statistics appeared after the count: by one, and by many.
+        .{ .counts = &.{ 3, 4 }, .actual = &.{4}, .want = 4, .ioctls = 2 },
+        .{ .counts = &.{ 3, 1500 }, .actual = &.{1500}, .want = 1500, .ioctls = 2 },
+        .{ .counts = &.{ 3, 4 }, .actual = &.{4}, .checks_count = true, .want = 4, .ioctls = 2 },
+        // Statistics went away after the count.
+        .{ .counts = &.{ 3, 2 }, .actual = &.{2}, .want = 2, .ioctls = 2 },
+        .{ .counts = &.{ 3, 2 }, .actual = &.{2}, .checks_count = true, .want = 2, .ioctls = 2 },
+        // The count is wrong every time.
+        .{ .counts = &.{3}, .actual = &.{4}, .want = null, .ioctls = 10 },
+        .{ .counts = &.{3}, .actual = &.{4}, .checks_count = true, .want = null, .ioctls = 10 },
+    }) |case| {
+        var fake = FakeStats{ .counts = case.counts, .actual = case.actual, .checks_count = case.checks_count };
+        const result = ethtool.ethtoolStatsWith(testing.allocator, &fake);
+        if (case.want) |want| {
+            const stats = try result;
+            defer testing.allocator.free(stats);
+            try testing.expectEqual(want, stats.len);
+            for (stats, 1..) |value, i| try testing.expectEqual(@as(u64, i), value);
+        } else {
+            try testing.expectError(error.MessageTooLarge, result);
+        }
+        try testing.expectEqual(case.ioctls, fake.ioctl_calls);
+        try testing.expect(!fake.overran);
+    }
+}
+
 test "veth peer index is the first statistic" {
     try testing.expectEqual(@as(i32, 42), try ethtool.parseVethPeerIndex(&.{ 42, 7, 7 }));
     try testing.expectError(error.NotSupported, ethtool.parseVethPeerIndex(&.{}));
@@ -1712,6 +1802,46 @@ test "integration: veth peer index" {
     defer testing.allocator.free(stats);
     try testing.expectEqual(@as(usize, try ethtool.ethtoolStringSetCount("zt_veth_a", ethtool.ETH_SS_STATS)), stats.len);
     try testing.expectEqual(@as(u64, @intCast(peer_index)), stats[0]);
+}
+
+// Runs ETHTOOL_GSTATS on a real device, but starts with a count that is one
+// too low.
+const StaleCount = struct {
+    dev: []const u8,
+    count_calls: usize = 0,
+
+    pub fn count(self: *StaleCount) ethtool.EthtoolError!u32 {
+        defer self.count_calls += 1;
+        const n = try ethtool.ethtoolStringSetCount(self.dev, ethtool.ETH_SS_STATS);
+        return if (self.count_calls == 0) n - 1 else n;
+    }
+
+    pub fn ioctl(self: *StaleCount, data: *anyopaque) ethtool.EthtoolError!linux.E {
+        const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.SocketOpenFailed;
+        const fd: linux.fd_t = @intCast(rc);
+        defer _ = linux.close(fd);
+        var ifr = std.mem.zeroes(linux.ifreq);
+        @memcpy(ifr.ifrn.name[0..self.dev.len], self.dev);
+        ifr.ifru.data = @ptrCast(data);
+        return linux.errno(linux.ioctl(fd, ethtool.SIOCETHTOOL, @intFromPtr(&ifr)));
+    }
+};
+
+test "integration: statistics survive a stale count" {
+    if (std.os.linux.getuid() != 0) return error.SkipZigTest;
+
+    var rt = try nl.NetlinkSocket.open(nl.NETLINK_ROUTE);
+    defer rt.close();
+    const index = addLink(&rt, "zt_veth_s", .veth) catch return error.SkipZigTest;
+    defer link.linkDel(&rt, index) catch {};
+
+    var ctx = StaleCount{ .dev = "zt_veth_s" };
+    const stats = try ethtool.ethtoolStatsWith(testing.allocator, &ctx);
+    defer testing.allocator.free(stats);
+    try testing.expectEqual(@as(usize, 2), ctx.count_calls);
+    try testing.expectEqual(@as(usize, try ethtool.ethtoolStringSetCount("zt_veth_s", ethtool.ETH_SS_STATS)), stats.len);
+    try testing.expectEqual(try ethtool.vethPeerIndex("zt_veth_s"), try ethtool.parseVethPeerIndex(stats));
 }
 
 test "integration: dummy device has no driver statistics" {

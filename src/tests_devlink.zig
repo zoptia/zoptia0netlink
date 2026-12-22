@@ -1317,6 +1317,16 @@ fn resourceChain(depth: usize) ReplyBuilder {
     return b;
 }
 
+test "parseResourcesMsgs rejects a second resource list in one message" {
+    var b = ReplyBuilder.initDevice(devlink.DEVLINK_CMD_RESOURCE_DUMP);
+    for (0..2) |_| {
+        const list = b.begin(devlink.DEVLINK_ATTR_RESOURCE_LIST | nl.NLA_F_NESTED);
+        putResource(&b, .{ .name = "a", .id = 1, .size = 1 });
+        b.end(list);
+    }
+    try testing.expectError(error.InvalidMessage, devlink.parseResourcesMsgs(testing.allocator, &.{b.bytes()}));
+}
+
 test "parseResourcesMsgs bounds the nesting depth" {
     const allocator = testing.allocator;
 

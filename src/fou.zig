@@ -23,7 +23,8 @@ pub const FouError = error{
     // The request does not fit in the netlink request buffer.
     RequestTooLarge,
     // A receive port that cannot be expressed as a valid request: an address
-    // family other than IPv4 or IPv6, or an address of the other family.
+    // family other than IPv4 or IPv6, an address of the other family, or a
+    // peer port without a peer address.
     InvalidFou,
 };
 
@@ -75,7 +76,7 @@ pub const Fou = struct {
     local: ?nl.Address = null,
     // Peer address the port is connected to; null for any.
     peer: ?nl.Address = null,
-    // Peer UDP port, in host byte order; 0 for any.
+    // Peer UDP port, in host byte order; 0 for any. Only valid with `peer`.
     peer_port: u16 = 0,
     // Device the port is bound to; 0 for none.
     ifindex: i32 = 0,
@@ -153,6 +154,9 @@ fn putKey(w: genl.AttrWriter, fou: *const Fou) error{ InvalidFou, RequestTooLarg
         if (nl.getIPFamily(addr.*) != fou.family) return error.InvalidFou;
         try w.put(if (v6) FOU_ATTR_PEER_V6 else FOU_ATTR_PEER_V4, addr.toBytes());
     }
+    // The kernel ignores a peer port that comes without a peer address, which
+    // would open the port to every peer.
+    if (fou.peer_port != 0 and fou.peer == null) return error.InvalidFou;
     if (fou.peer_port != 0) try w.put(FOU_ATTR_PEER_PORT, &nl.uint16AttrBE(fou.peer_port));
     if (fou.ifindex != 0) try w.put(FOU_ATTR_IFINDEX, &nl.uint32Attr(@bitCast(fou.ifindex)));
 }
@@ -164,7 +168,7 @@ pub fn buildFouAddRequest(family_id: u16, fou: *const Fou) error{ InvalidFou, Re
     try putKey(w, fou);
     try w.put(FOU_ATTR_TYPE, &.{fou.encap_type});
     // GUE names the inner protocol in its own header, and the kernel rejects
-    // a protocol given alongside it.
+    // the 0 that a GUE port would have here.
     if (fou.encap_type != FOU_ENCAP_GUE) try w.put(FOU_ATTR_IPPROTO, &.{fou.protocol});
     return req;
 }

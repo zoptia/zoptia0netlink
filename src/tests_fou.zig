@@ -188,6 +188,23 @@ test "fou requests reject an unusable port description" {
         .port = 1,
         .peer = .{ .v4 = .{ 127, 0, 0, 1 } },
     }));
+    // A peer port without the peer address it belongs to.
+    try testing.expectError(error.InvalidFou, fou.buildFouAddRequest(fam, &.{ .port = 1, .peer_port = 2 }));
+    try testing.expectError(error.InvalidFou, fou.buildFouDelRequest(fam, &.{ .port = 1, .peer_port = 2 }));
+}
+
+test "the kernel ignores a peer port without a peer address" {
+    if (std.os.linux.getuid() != 0) return error.SkipZigTest;
+    var g = try Generic.open();
+    defer g.sock.close();
+
+    const port = fou.Fou{ .port = 15561, .protocol = 4, .encap_type = fou.FOU_ENCAP_DIRECT };
+    var req = try fou.buildFouAddRequest(g.family_id, &port);
+    try genl.AttrWriter.init(&req).put(fou.FOU_ATTR_PEER_PORT, &nl.uint16AttrBE(15562));
+    try req.executeDiscard(&g.sock);
+    defer fou.fouDel(&g.sock, g.family_id, &port) catch {};
+    // This is why such a request is refused before it is sent.
+    try testing.expectEqual(0, (try g.find(nl.FAMILY_V4, port.port)).?.peer_port);
 }
 
 // =============================================================================

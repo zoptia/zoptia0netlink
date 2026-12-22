@@ -1135,7 +1135,12 @@ pub fn parseResourcesMsgs(allocator: std.mem.Allocator, msgs: []const []const u8
             switch (attr.type_) {
                 DEVLINK_ATTR_BUS_NAME => bus = stringOf(attr.data),
                 DEVLINK_ATTR_DEV_NAME => device = stringOf(attr.data),
-                DEVLINK_ATTR_RESOURCE_LIST => list = attr.data,
+                DEVLINK_ATTR_RESOURCE_LIST => {
+                    // The decoding pass below walks every list, so each one
+                    // has to be counted; the kernel sends one per message.
+                    if (list != null) return error.InvalidMessage;
+                    list = attr.data;
+                },
                 else => {},
             }
         }

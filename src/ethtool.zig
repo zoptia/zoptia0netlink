@@ -39,7 +39,8 @@ pub const EthtoolError = error{
     NotFound,
     // EINVAL from the SIOCETHTOOL ioctl.
     InvalidArgument,
-    // EMSGSIZE: the rule table grew between counting and listing.
+    // EMSGSIZE: the rule table grew between counting and listing. Also when
+    // the number of statistics kept changing while they were read.
     MessageTooLarge,
     // Any other SIOCETHTOOL failure.
     IoctlFailed,
@@ -886,6 +887,12 @@ pub fn validateDevName(dev: []const u8) error{ InvalidName, NameTooLong }!void {
 // Issue SIOCETHTOOL on `dev`. `data` points at an ethtool command struct,
 // whose first u32 is the command, with whatever room that command needs.
 fn ethtoolIoctl(dev: []const u8, data: *anyopaque) EthtoolError!void {
+    const errno = try ethtoolIoctlErrno(dev, data);
+    if (errno != .SUCCESS) return ioctlError(errno);
+}
+
+// Like ethtoolIoctl, but hands back the errno of the ioctl itself.
+fn ethtoolIoctlErrno(dev: []const u8, data: *anyopaque) error{ InvalidName, NameTooLong, SocketOpenFailed }!linux.E {
     try validateDevName(dev);
 
     const sock_rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
@@ -897,8 +904,7 @@ fn ethtoolIoctl(dev: []const u8, data: *anyopaque) EthtoolError!void {
     @memcpy(ifr.ifrn.name[0..dev.len], dev);
     ifr.ifru.data = @ptrCast(data);
 
-    const errno = linux.errno(linux.ioctl(fd, SIOCETHTOOL, @intFromPtr(&ifr)));
-    if (errno != .SUCCESS) return ioctlError(errno);
+    return linux.errno(linux.ioctl(fd, SIOCETHTOOL, @intFromPtr(&ifr)));
 }
 
 // ethtoolStringSetCount returns the number of strings in one of a device's
@@ -918,20 +924,82 @@ pub fn ethtoolStringSetCount(dev: []const u8, string_set: u32) EthtoolError!u32 
 // its ETH_SS_STATS strings. The caller frees the returned slice.
 // Equivalent to the values of: `ethtool -S $dev`
 pub fn ethtoolStats(allocator: std.mem.Allocator, dev: []const u8) EthtoolError![]u64 {
-    const count = try ethtoolStringSetCount(dev, ETH_SS_STATS);
+    const Ctx = struct {
+        dev: []const u8,
 
-    // The 8-byte header takes the first slot and the values follow it.
-    const buf = try allocator.alloc(u64, @as(usize, count) + 1);
-    defer allocator.free(buf);
-    @memset(buf, 0);
-    const hdr = EthtoolStatsHdr{ .n_stats = count };
-    @memcpy(std.mem.asBytes(&buf[0]), std.mem.asBytes(&hdr));
+        pub fn count(self: @This()) EthtoolError!u32 {
+            return ethtoolStringSetCount(self.dev, ETH_SS_STATS);
+        }
 
-    try ethtoolIoctl(dev, buf.ptr);
-
-    const reply = nl.bytesAsValue(EthtoolStatsHdr, std.mem.asBytes(&buf[0]));
-    return allocator.dupe(u64, buf[1..][0..@min(reply.n_stats, count)]);
+        pub fn ioctl(self: @This(), data: *anyopaque) EthtoolError!linux.E {
+            return ethtoolIoctlErrno(self.dev, data);
+        }
+    };
+    return ethtoolStatsWith(allocator, Ctx{ .dev = dev });
 }
+
+// How often ethtoolStatsWith starts over when the count changes under it.
+const max_stats_attempts = 10;
+
+// The command sequence behind ethtoolStats. `ctx.count()` returns the number
+// of statistics and `ctx.ioctl(data)` runs ETHTOOL_GSTATS on a struct
+// ethtool_stats and returns its errno.
+//
+// The number of statistics can change between the two, for example with the
+// number of queues. Older kernels then write as many values as there are now,
+// whatever room the caller has, so the buffer ends at an inaccessible page:
+// the excess fails with EFAULT instead of overwriting memory. Newer kernels
+// report no statistics at all when the count they are given is not current.
+// Both cases start over with a new count.
+pub fn ethtoolStatsWith(allocator: std.mem.Allocator, ctx: anytype) EthtoolError![]u64 {
+    for (0..max_stats_attempts) |_| {
+        const count = try ctx.count();
+        if (count == 0) return allocator.alloc(u64, 0);
+
+        const size = std.math.mul(usize, count, @sizeOf(u64)) catch return error.OutOfMemory;
+        const guarded = try GuardedBuffer.init(std.math.add(usize, size, @sizeOf(EthtoolStatsHdr)) catch return error.OutOfMemory);
+        defer guarded.deinit();
+        const buf = guarded.data;
+        const hdr = EthtoolStatsHdr{ .n_stats = count };
+        @memcpy(buf[0..@sizeOf(EthtoolStatsHdr)], std.mem.asBytes(&hdr));
+
+        switch (try ctx.ioctl(buf.ptr)) {
+            .SUCCESS => {},
+            .FAULT => continue,
+            else => |errno| return ioctlError(errno),
+        }
+        if (nl.bytesAsValue(EthtoolStatsHdr, buf).n_stats != count) continue;
+
+        const stats = try allocator.alloc(u64, count);
+        @memcpy(std.mem.sliceAsBytes(stats), buf[@sizeOf(EthtoolStatsHdr)..]);
+        return stats;
+    }
+    return error.MessageTooLarge;
+}
+
+// Zeroed memory that ends right before an inaccessible page.
+const GuardedBuffer = struct {
+    mapping: []u8,
+    data: []u8,
+
+    fn init(len: usize) error{OutOfMemory}!GuardedBuffer {
+        const page = std.heap.pageSize();
+        if (len > std.math.maxInt(usize) - 2 * page) return error.OutOfMemory;
+        const usable = std.mem.alignForward(usize, len, page);
+
+        const rc = linux.mmap(null, usable + page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.OutOfMemory;
+        const mapping = @as([*]u8, @ptrFromInt(rc))[0 .. usable + page];
+        const self = GuardedBuffer{ .mapping = mapping, .data = mapping[usable - len .. usable] };
+        errdefer self.deinit();
+        if (linux.errno(linux.mprotect(mapping.ptr + usable, page, .{})) != .SUCCESS) return error.OutOfMemory;
+        return self;
+    }
+
+    fn deinit(self: GuardedBuffer) void {
+        _ = linux.munmap(self.mapping.ptr, self.mapping.len);
+    }
+};
 
 // vethPeerIndex returns the interface index of the other end of a veth pair.
 // veth reports it as its first statistic; the device type is not checked, so
